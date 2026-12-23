@@ -286,10 +286,14 @@ static void sheng_dpu_vblank_arm(bool en) {
 }
 static uint64_t sheng_dpu_vblank_last_abs(void) { return gHwVblankLastAbs; }
 static void sheng_display_standby_notify(bool) {}
-static void sheng_display_standby_wait_awake(void) {
+static bool sheng_display_standby_wait_awake(void) {
     ++gStandbyWaitCalls;
     gLastStandbySeq = ++gEventSeq;
+    return true;
 }
+static bool sheng_display_standby_clocks_gated(void) { return false; }
+static bool sheng_display_standby_mmio_enter(void) { return true; }
+static void sheng_display_standby_mmio_exit(void) {}
 static void native_legacy_vsync_notify(void *, uint64_t, uint64_t, uint64_t) {}
 static void native_legacy_vsync_observed(unsigned, unsigned) {}
 static int PE_current_console(PE_Video *v) { *v = gVideo; return 0; }
