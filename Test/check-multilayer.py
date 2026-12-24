@@ -273,6 +273,7 @@ struct Display {
     DirectSlot directSlots[kDirectSlots] = {};
     std::vector<uint64_t> directPagesBuf = std::vector<uint64_t>(16384, 0);
     uint64_t *directPages = directPagesBuf.data();
+    void handOffConsole() {}
     unsigned finishCalls = 0, armLatchCalls = 0;
     bool gpuLayersReady = true;
 
@@ -451,6 +452,16 @@ int main() {
     assert(d.finishCalls == finBefore + 1);
     assert(state.curLayerState[1].geom.dx == 50 && state.curLayerState[1].geom.dy == 60);
 
+    /* 7b. macOS transform guard: non-zero transform word at 0x268 + l*4 MUST be rejected when NATIVE_LEGACY_MACOS=1. */
+    auto reqTransformed = req4;
+    const uint32_t hflip = 5u;
+    std::memcpy(reqTransformed.raw + 0x268u + 1u * 4u, &hflip, 4);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    assert(!d.validateSwapMultiLayer(&reqTransformed));
+#else
+    assert(d.validateSwapMultiLayer(&reqTransformed));
+#endif
+
     /* 7. UBWC coverage check uses layer source (256x256), NOT display dims (1206x2622),
           and hard-rejects (-2) when companion is registered but fails coverage/retain! */
     IOMemoryDescriptor ubwcSrc(0xc0000000ULL, 256 * 256 * 4);
@@ -498,3 +509,16 @@ with tempfile.TemporaryDirectory(prefix='gop-multilayer-') as directory:
                     '-I', str(repo),
                     str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
     subprocess.run([str(root / 'test')], check=True)
+    # Also verify macOS mode (NATIVE_LEGACY_MACOS=1) transform guard + source invariants for CursorPlane / slot 470/471 / block 65.
+    assert 'setProperty("CursorPlane",1ULL,32);' in text, 'FAIL: missing CursorPlane=1 property for macOS multi-layer'
+    assert 'removeProperty("CursorPlane");' in text, 'FAIL: missing removeProperty("CursorPlane") in publishOneLayer'
+    assert 'setProperty("PreferredTimingElements",timings)' in text, 'FAIL: missing PreferredTimingElements'
+    assert 'bool are_timings_enabled() const override' in text, 'FAIL: missing macOS slot 470 are_timings_enabled'
+    assert 'void clear_up_swap_queue_gated() override' in text, 'FAIL: missing macOS slot 471 clear_up_swap_queue_gated'
+    assert 'IOReturn getDigitalModeBlock(' in text, 'FAIL: missing macOS slot 333 getDigitalModeBlock'
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-DNATIVE_LEGACY_MACOS=1',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-I', str(repo),
+                    str(root / 'test.cpp'), '-o', str(root / 'test-macos')], check=True)
+    subprocess.run([str(root / 'test-macos')], check=True)

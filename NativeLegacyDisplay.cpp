@@ -1200,6 +1200,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(dict && count && dict->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",dict);
             OSSafeReleaseNULL(count);OSSafeReleaseNULL(dict);
             setProperty("IOMFBDisableFlip",kOSBooleanTrue);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+            // QuartzCore reads "CursorPlane" when CADeviceIsVirtualized == 1 (vmm-present);
+            // without it cursor_plane stays 0 and WindowServer submits the cursor on layer 0,
+            // overwriting the desktop surface.
+            setProperty("CursorPlane",1ULL,32);
+#endif
             if(&native_dpu_ubwc_ready && native_dpu_ubwc_ready()) {
                 constexpr uint64_t kMaxComp=64ULL<<20;
                 setProperty("IOMFBMaxCompressedSizeInBytes",kMaxComp,64);
@@ -2538,6 +2544,9 @@ public:
         OSNumber *count=OSNumber::withNumber(1ULL,32);
         if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        removeProperty("CursorPlane");
+#endif
     }
     void publishMultiLayerProperties() {
         if(!ml)return;
@@ -2546,6 +2555,9 @@ public:
         if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
         setProperty("IOMFBDisableFlip",kOSBooleanTrue);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        setProperty("CursorPlane",1ULL,32);
+#endif
         if(ml->ubwcEnabled) {
             constexpr uint64_t kMaxComp=64ULL<<20;
             setProperty("IOMFBMaxCompressedSizeInBytes",kMaxComp,64);
@@ -3283,6 +3295,33 @@ public:
 #endif
     }
 #endif
+#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
+    // macOS 27.3+: slot 470 is are_timings_enabled() (const predicate called even while the swap queue is active,
+    // e.g. from disp_has_no_clients_gated) and slot 471 is clear_up_swap_queue_gated() (called on timeout/cancel).
+    // Never wipe pending swap or multi-layer state from are_timings_enabled().
+    bool are_timings_enabled() const override {
+        return false;
+    }
+    void clear_up_swap_queue_gated() override {
+        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+        disarmFenceWatch();
+        if(fenceTimer)fenceTimer->cancelTimeout();
+        if(latchTimer)latchTimer->cancelTimeout();
+        if(latchRequest && phase1){Phase1Write update;obsInc(4);}
+        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
+        vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+        clearStaged();
+        for(auto &tk:takenSwaps)tk={};
+        scanReturn.reset();
+        snapshotPin.cancelPendingWork();
+        fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+        hasBackendLayout=false;
+        resetMultiLayerOnCancel();
+        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
+        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
+    }
+#endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     // macOS: the family calls this slot (notify_swap_done_gated) as the current swap completes. Its swap info goes to the clients
     // that asked for it (swap_info_notify_dispatch_gated, which calls doSwapInfoNotify per request) unless notifications are held,
@@ -3479,6 +3518,11 @@ public:
                         }
                         if(!firstSurface)firstSurface=surf;
                         if(!surf->metaCast("IOSurface")){reason=2;layersOk=false;break;}
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                        // Reject rotated/flipped layers (IOMobileFramebufferLegacy request + 0x268 + l*4);
+                        // IOMFBDisableFlip is advertised true so WindowServer composites transformed layers.
+                        if(word(0x268u+l*4u)!=0u){reason=3;layersOk=false;break;}
+#endif
                         uint32_t srect[4]={},drect[4]={};
                         memcpy(srect,bytes+kRequestRect0+l*16u,sizeof(srect));
                         memcpy(drect,bytes+kRequestRect1+l*16u,sizeof(drect));
@@ -3797,7 +3841,9 @@ public:
                !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
             if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
-                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
+                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&
+                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&
+                 setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
         } while(false);
         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
         OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
@@ -3921,6 +3967,17 @@ public:
         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
         return kIOReturnSuccess;
     }
+#if defined(NATIVE_LEGACY_DIGITAL_MODE_BLOCK) && NATIVE_LEGACY_DIGITAL_MODE_BLOCK
+    IOReturn getDigitalModeBlock(task_t,uint32_t block,uint32_t offset,const uint64_t *,uint32_t parameterCount,uint8_t *output,size_t length) const override {
+        // macOS IOMobileFramebufferGetDigitalOutMode queries the fixed 44-byte block 65.
+        if(block!=65)return kIOReturnUnsupported;
+        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),uint32_t(kDisplayTimingID)};
+        if(offset!=0 || parameterCount!=0 || !output || length!=sizeof(mode))return kIOReturnBadArgument;
+        if(!primary || !bootMapping)return kIOReturnNotReady;
+        memcpy(output,mode,sizeof(mode));
+        return kIOReturnSuccess;
+    }
+#endif
     IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
     // No gamma or color-matrix hardware: the scanout is the surface as given. By default (legacy-hw-color=1),
     // accept gamma and color-matrix calls with kIOReturnSuccess (as Apple's virtual-machine display does):
