@@ -1177,9 +1177,44 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return false;
 #endif
     }
+    uint32_t desiredDirectLayers(const NativeDpuBackendOps **outOps=nullptr) const {
+        if(outOps)*outOps=nullptr;
+        unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return 1u;
+        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+        if(!ops || !(ops->capabilities & native_dpu::kCapMultiLayer))return 1u;
+        unsigned dpuLayers=0;
+        const bool hasDpuLayersArg=PE_parse_boot_argn("dpu-layers",&dpuLayers,sizeof(dpuLayers));
+        if(!hasDpuLayersArg)dpuLayers=nativeDpuBackendDefaultLayers(ops);
+        if(dpuLayers>native_dpu::kMaxLayers)dpuLayers=native_dpu::kMaxLayers;
+        if(dpuLayers<1u)dpuLayers=1u;
+        if(outOps)*outOps=ops;
+        return dpuLayers;
+    }
+    void publishInitialLayerProperties() {
+        const NativeDpuBackendOps *ops=nullptr;
+        const uint32_t layers=desiredDirectLayers(&ops);
+        if(layers>1u && ops) {
+            OSDictionary *dict=OSDictionary::withCapacity(1);
+            OSNumber *count=OSNumber::withNumber(uint64_t(layers),32);
+            if(dict && count && dict->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",dict);
+            OSSafeReleaseNULL(count);OSSafeReleaseNULL(dict);
+            setProperty("IOMFBDisableFlip",kOSBooleanTrue);
+            if(&native_dpu_ubwc_ready && native_dpu_ubwc_ready()) {
+                constexpr uint64_t kMaxComp=64ULL<<20;
+                setProperty("IOMFBMaxCompressedSizeInBytes",kMaxComp,64);
+                setProperty("IOMFBCompressionSupport",1ULL,32);
+                setProperty("IOMFBAsyncRGBCompressionSupport",0ULL,32);
+            }
+        } else {
+            publishOneLayer();
+        }
+    }
     void startDirect() {
         unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
+        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {
+            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+        }
         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
         if(memory)memory->release();
@@ -1192,7 +1227,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(addedLatch)loop->removeEventSource(latchTimer);
             if(addedFence)loop->removeEventSource(fenceTimer);
             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
-            return;
+            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
         }
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
         const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
@@ -1219,7 +1254,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             loop->removeEventSource(fenceTimer);
             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
             mdp=nullptr;
-            return;
+            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
         }
         directPagesCap=pagesCap;
         if(wantMulti) {
@@ -1243,7 +1278,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             } else {
                 if(lock)IOSimpleLockFree(lock);
                 if(state)IOFree(state,sizeof(MultiLayerState));
+                publishOneLayer();removeProperty("IOMFBDisableFlip");
             }
+        } else {
+            publishOneLayer();removeProperty("IOMFBDisableFlip");
         }
         unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
         gopSurfaceFence=(sfMode!=0);
@@ -2483,11 +2521,6 @@ public:
             gPhase1E1Written = 0;
             obsSet(0,3);
         }
-        publishOneLayer();
-        {
-            unsigned blCtrl=1;PE_parse_boot_argn("backlight-control",&blCtrl,sizeof(blCtrl));
-            if(blCtrl!=0)setProperty("NativeSandboxGrantProcess","backboardd,WindowServer,corebrightnessd");
-        }
         unsigned pllMode=1;PE_parse_boot_argn("gop-vsync-pll",&pllMode,sizeof(pllMode));
         gopVsyncPll=(pllMode!=0);
         unsigned latch2Stage=1;PE_parse_boot_argn("gop-latch-2stage",&latch2Stage,sizeof(latch2Stage));
@@ -2615,6 +2648,11 @@ public:
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
         unsigned hz=native_legacy_refresh_hz();
         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+        {
+            unsigned blCtrl=1;PE_parse_boot_argn("backlight-control",&blCtrl,sizeof(blCtrl));
+            if(blCtrl!=0)setProperty("NativeSandboxGrantProcess","backboardd,WindowServer,corebrightnessd");
+        }
+        publishInitialLayerProperties();
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
     bool isMainDisplay() override {return primary;}
