@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 
 namespace {
 
@@ -619,10 +620,35 @@ void testCleanResets()
     }
 }
 
+// 7. Hardware VBLANK as the clients' refresh tick: every one at the panel's rate, every second one for vsync=60 at 120 Hz.
+unsigned ticksPerSecond(uint64_t panelPeriod, uint64_t advertised, uint64_t jitter)
+{
+    unsigned ticks = 0;
+    uint64_t last = 0, base = 1000000ull;
+    for (unsigned i = 0; i < 120; ++i) {
+        const uint64_t now = base + i * panelPeriod + (i % 3) * jitter;
+        if (native_latch::vblankIsTick(now, last, advertised)) { last = now; ++ticks; }
+    }
+    return ticks;
+}
+
+void testVblankTickDivider()
+{
+    const uint64_t drift = kPeriod120Hz / 200;  // panel 0.5 % faster or slower than its nominal rate
+    for (uint64_t jitter : {uint64_t(0), usTo24MHz(500)}) {
+        for (uint64_t panel : {kPeriod120Hz - drift, kPeriod120Hz, kPeriod120Hz + drift}) {
+            assert(ticksPerSecond(panel, kPeriod120Hz, jitter) == 120);
+            assert(ticksPerSecond(panel, kPeriod60Hz, jitter) == 60);
+        }
+    }
+    assert(native_latch::vblankIsTick(5, 10, kPeriod60Hz));
+}
+
 }  // namespace
 
 int main()
 {
+    testVblankTickDivider();
     testStage1CoarseSleepBounds();
     testStage2FinePollHandoff();
     testSteadyStateAndOvershootSelfHeal();
