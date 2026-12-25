@@ -1198,7 +1198,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
         const uint64_t now=hwTs?hwTs:mach_absolute_time();
         if(gopVsyncPll)vsyncPllAnchor=now;
-        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
+        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}
         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
             native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
             native_legacy_vsync_observed(1,vsyncHz);
@@ -2901,14 +2901,19 @@ public:
                 hasBackendLayout=false;
                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
             }
+            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
+            bool armedVblankForCounter=false;
             if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+                if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
+                    sheng_dpu_vblank_arm(true);
+                    armedVblankForCounter=true;
+                }
                 const uint32_t fc=ops->frameCounter(ops->context);
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
             }
             native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(flipLayers(empty,0u,plan.background)) {
                 {
                     const IOInterruptState st=mlLock();
@@ -2926,6 +2931,11 @@ public:
                 shadowValid=false;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();armLatchTimer(true);
                 return true;
+            }
+            ml->pendingHasCounter=false;
+            ml->pendingStartCounter=0u;
+            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
+                sheng_dpu_vblank_arm(false);
             }
             transferred=true;finishTransfer(request,true,mach_absolute_time());
             mlSyncValidatedState();
@@ -3030,13 +3040,18 @@ public:
             // Every DPU commit (including single-plane cursor/overlay or background-only updates)
             // must wait for hardware CTL_FLUSH latch before retiring so the next swap cannot
             // overwrite SSPP/LM/CTL shadow registers or pendingFlushMask mid-frame.
+            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
+            bool armedVblankForCounter=false;
             if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+                if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
+                    sheng_dpu_vblank_arm(true);
+                    armedVblankForCounter=true;
+                }
                 const uint32_t fc=ops->frameCounter(ops->context);
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
             }
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(flipLayers(descs,native_dpu::kMaxLayers,plan.background)) {
                 // Backend present() published armed keys; release preparing reservations now.
                 mlReleaseReservations();
@@ -3065,6 +3080,11 @@ public:
                 shadowValid=false;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();armLatchTimer(true);
                 return true;
+            }
+            ml->pendingHasCounter=false;
+            ml->pendingStartCounter=0u;
+            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
+                sheng_dpu_vblank_arm(false);
             }
         }
         mlReleaseReservations();
