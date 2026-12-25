@@ -389,7 +389,7 @@ struct Display {
     bool gopVsyncPll = false, timedKickDeferred = false, stagedReady = false, hasPrevConfirmedHash = false;
     bool vsyncArmed = false, mockVsyncWanted = false, fenceWatchArmed = false, fenceCaptured = false, fenceSlow = false;
     int shownSlot = -1, pendingSlot = -1, stagedSlot = -1;
-    uint32_t shownStride = 0, pendingObs5FrameId = 0, pendingFenceWaitUs = 0, obsContentGen = 0;
+    uint32_t shownStride = 0, pendingObs5FrameId = 0, pendingFenceWaitUs = 0, obsContentGen = 0, hwVblankWatchdogMisses = 0;
     uint32_t fenceTarget = 0, fenceTarget1 = 0;
     uint8_t pendingDigestFlags = 0;
     unsigned vsyncHz = 120u;
@@ -448,7 +448,9 @@ struct Display {
     const OriginalLegacySwapRequest *pendingSwapRequest() const {
         return !mockQueue.empty() ? mockQueue.front() : pendingReq;
     }
+    mutable unsigned queuedAfterCalls = 0;
     const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *r) const {
+        ++queuedAfterCalls;
         if (!r || mockQueue.empty()) return nullptr;
         for (size_t i = 0; i + 1 < mockQueue.size(); ++i) {
             if (mockQueue[i] == r) return mockQueue[i + 1];
@@ -493,7 +495,14 @@ struct Display {
         return true;
     }
     void stat(unsigned i) { ++native_legacy_swapstat[i]; }
-    void note(unsigned, int, const OriginalLegacySwapRequest *) {}
+    void note(unsigned, int, const OriginalLegacySwapRequest *r) {
+        if (r) {
+            /* Mirror real note() gpu-trace dereference so ASan catches any UAF on freed latchRequest! */
+            OSObject *s = nullptr;
+            std::memcpy(&s, r->raw + kRequestSurfaces, sizeof(s));
+            (void)s;
+        }
+    }
     void noteFlipDelay(const OriginalLegacySwapRequest *) {}
     void noteScanTaken(const OriginalLegacySwapRequest *, const void *) {}
     void removeValidated(const OriginalLegacySwapRequest *r) { if (ml) mlRemoveValidated(r); }
@@ -930,16 +939,18 @@ int main() {
     assert(d.mockQueue.empty());
 
     /* 11. Regression: latchCanceled (clear_up_swap_queue_gated during in-flight latch) keeps pendingSlots pinned until
-           hardware confirms latch, promotes shownSlots, and skips retireSwap (never double-completing cancelled swap)! */
-    auto reqCancelLatch = makeMlReq(lSurfs, sRects, dRects, 0x00000003U, 0x00000000U, 0);
-    assert(d.validateSwapMultiLayer(&reqCancelLatch));
-    d.mockQueue.push_back(&reqCancelLatch);
-    assert(d.kickOnceMultiLayer(&reqCancelLatch));
-    assert(d.latchRequest == &reqCancelLatch);
+           hardware confirms latch, promotes shownSlots, skips retireSwap, AND NEVER dereferences the freed latchRequest!
+           Heap-allocate and delete reqCancelLatch before latchTick() so ASan catches any UAF (e.g. SwapInfoA or note()). */
+    auto *reqCancelLatch = new OriginalLegacySwapRequest(makeMlReq(lSurfs, sRects, dRects, 0x00000003U, 0x00000000U, 0));
+    assert(d.validateSwapMultiLayer(reqCancelLatch));
+    d.mockQueue.push_back(reqCancelLatch);
+    assert(d.kickOnceMultiLayer(reqCancelLatch));
+    assert(d.latchRequest == reqCancelLatch);
     state.latchCanceled = true;
     state.activeRequest = nullptr;
     d.mockQueue.clear();
     d.mockCurrent = nullptr;
+    delete reqCancelLatch; // Simulates IOMobileFramebufferLegacy::clear_up_swap_queue_gated() freeing the canceled request!
     const unsigned retBeforeCancel = d.retireCalls;
     const unsigned kickBeforeCancel = d.kickCalls;
     gB.fc = 113; gB.ctlFlushReg = 0u; gNowUs += 1000;
@@ -969,13 +980,48 @@ int main() {
     d.vsyncTick();
     assert(!d.timedKickDeferred && d.kickCalls == kicksBeforeVs + 1);
 
-    /* Watchdog vsyncTick() recovery when gopHwVblank=true MUST re-arm HW VBlank instead of abandoning it! */
+    /* Watchdog vsyncTick() recovery when gopHwVblank=true MUST re-arm HW VBlank, and after 2 consecutive misses
+       MUST fall back to full vsyncNext cadence instead of degrading permanently to 40 Hz (25 ms)! */
     d.vsyncArmed = true;
     d.mockVsyncWanted = true;
+    d.hwVblankWatchdogMisses = 0;
     gVblankHwArmed = false;
     const unsigned armTrueBefore = gVblankArmTrue;
     d.vsyncTick();
     assert(gVblankHwArmed && gVblankArmTrue == armTrueBefore + 1);
+    assert(d.hwVblankWatchdogMisses == 1u);
+    d.vsyncTick();
+    assert(d.hwVblankWatchdogMisses == 2u && d.vsyncTimerObj.lastWake == d.vsyncNext);
+    d.hwVblankTick();
+    assert(d.hwVblankWatchdogMisses == 0u); // HW VBlank recovery resets watchdog miss counter!
+
+    /* 13. Regression: off-workloop validateSwapMultiLayer() full-table eviction MUST NEVER walk swapQueue via queuedAfter()! */
+    std::vector<OriginalLegacySwapRequest> floodReqs(Display::MultiLayerState::kPlanSlots + 2);
+    d.mockQueue.clear();
+    d.mockQueue.push_back(&reqDeskA);
+    d.mockQueue.push_back(&reqCurB);
+    d.queuedAfterCalls = 0;
+    for (auto &fr : floodReqs) {
+        fr = makeMlReq(lSurfs, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&fr));
+    }
+    assert(d.queuedAfterCalls == 0u); // ZERO off-workloop TAILQ dereferences!
+    for (auto &fr : floodReqs) d.removeValidated(&fr);
+    d.mockQueue.clear();
+
+    /* 14. Regression: directToBoot() and black blank MUST NOT clobber valLayerState when a newer swap is already validated! */
+    auto reqBlackA = makeMlReq(noSurfs, sRects, dRects, 0x8000000fU, 0x8000000fU, 0xff000000U);
+    auto reqNextActive = makeMlReq(lSurfs, sRects, dRects, 0x80000003U, 0x80000000U, 0xff000000U);
+    assert(d.validateSwapMultiLayer(&reqBlackA));
+    assert(d.validateSwapMultiLayer(&reqNextActive));
+    assert(state.valLayerState[0].active && state.valLayerState[1].active);
+    assert(d.kickOnceMultiLayer(&reqBlackA));
+    /* reqNextActive is still validated in ml->plans[], so valLayerState[0..1] MUST remain active! */
+    assert(state.valLayerState[0].active && state.valLayerState[1].active);
+    d.directBoot = false;
+    d.directToBoot();
+    assert(state.valLayerState[0].active && state.valLayerState[1].active);
+    d.removeValidated(&reqNextActive);
 
     /* Cleanup allocated mock slots cleanly for LeakSanitizer. */
     for (unsigned k = 0; k < 12; ++k) {
@@ -1002,6 +1048,7 @@ with tempfile.TemporaryDirectory(prefix='gop-multilayer-') as directory:
     assert 'setProperty("CursorPlane",1ULL,32);' in text, 'FAIL: missing CursorPlane=1 property for macOS multi-layer'
     assert 'removeProperty("CursorPlane");' in text, 'FAIL: missing removeProperty("CursorPlane") in publishOneLayer'
     assert 'setProperty("PreferredTimingElements",timings)' in text, 'FAIL: missing PreferredTimingElements'
+    assert 'if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);' in text, 'FAIL: setPowerState(0) must not set gPanelBlanked=true'
     assert 'bool are_timings_enabled() const override' in text, 'FAIL: missing macOS slot 470 are_timings_enabled'
     assert 'void clear_up_swap_queue_gated() override' in text, 'FAIL: missing macOS slot 471 clear_up_swap_queue_gated'
     assert 'IOReturn getDigitalModeBlock(' in text, 'FAIL: missing macOS slot 333 getDigitalModeBlock'
