@@ -65,6 +65,13 @@ inline Plan planArm(const Config &cfg, uint64_t vsyncPllAnchor, uint64_t now, bo
     return {Mode::FineTimeout150US, 0, false};
 }
 
+// A panel VBLANK is a refresh tick for clients when a full advertised period (less a quarter for interrupt jitter) has passed
+// since the last one. At the panel's own rate that is every VBLANK; vsync=60 on a 120 Hz panel takes every second one.
+inline bool vblankIsTick(uint64_t now, uint64_t lastTick, uint64_t vsyncInterval)
+{
+    return !lastTick || now < lastTick || now - lastTick >= vsyncInterval - vsyncInterval / 4;
+}
+
 enum class LatchOutcome : uint8_t {
     NoChange,         // !pllEnabled || pending || late
     AnchorLocked,     // Stage 2 fine poll confirmed true VBLANK edge: vsyncPllAnchor = latchNow

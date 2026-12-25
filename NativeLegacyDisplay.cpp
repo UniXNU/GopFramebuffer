@@ -681,7 +681,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // The refresh tick runs on the family's work loop, the loop of the command gate that registers and removes the vsync clients, so the
     // client queue (kLegacyVsyncClients) never changes while the sender walks it.
     IOTimerEventSource *vsyncTimer=nullptr;
-    uint64_t vsyncInterval=0,vsyncNext=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0;
+    uint64_t vsyncInterval=0,vsyncNext=0,vsyncTicked=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0;
     uint64_t measuredPeriod=0,lastConfirmedLatchAbs=0;
     native_timed_present::PeriodEstimator periodEst={};
     uint64_t latchLeadAbs=0,latchPollAbs=0;
@@ -1129,9 +1129,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(gopVsyncPll)vsyncPllAnchor=now;
         if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
-            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
-            native_legacy_vsync_observed(1,vsyncHz);
-            vsyncNext=now+vsyncInterval;
+            if(native_latch::vblankIsTick(now,vsyncTicked,vsyncInterval)) {
+                vsyncTicked=now;
+                native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+                native_legacy_vsync_observed(1,vsyncHz);
+                vsyncNext=now+vsyncInterval;
+            }
             // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
             uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
             vsyncTimer->wakeAtTime(now+wd);
@@ -2350,7 +2353,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // the last client is removed.
     void armVsync() {
         if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
-        vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
+        vsyncArmed=true;vsyncTicked=0;vsyncNext=mach_absolute_time()+vsyncInterval;
         if(gopHwVblank && &sheng_dpu_vblank_arm) {
             sheng_dpu_vblank_arm(true);
             uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
