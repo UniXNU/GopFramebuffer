@@ -748,7 +748,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool ubwcEnabled;
         bool fp16Enabled;
         bool tenBitEnabled;
+        struct SlotAnchor {
+            const OSObject *surface;
+            const IOMemoryDescriptor *memory;
+            uint64_t anchorPhysical;
+        };
         DirectSlot slots[kMaxSlots];
+        SlotAnchor slotAnchors[kMaxSlots];
         int shownSlots[native_dpu::kMaxLayers];
         int pendingSlots[native_dpu::kMaxLayers];
         int stagedSlots[native_dpu::kMaxLayers];
@@ -780,6 +786,42 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void mlUnlock(IOInterruptState st) const {
         if(ml && ml->planLock)IOSimpleLockUnlockEnableInterrupt(ml->planLock,st);
     }
+    void mlSetSlotAnchor(unsigned slot,const OSObject *surface,const IOMemoryDescriptor *memory,uint64_t anchorPa) {
+        if(!ml || slot>=MultiLayerState::kMaxSlots)return;
+        const IOInterruptState st=mlLock();
+        ml->slotAnchors[slot]={surface,memory,anchorPa};
+        for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
+            if(k!=slot && ml->slotAnchors[k].surface==surface && ml->slotAnchors[k].memory==memory) {
+                ml->slotAnchors[k].anchorPhysical=anchorPa;
+            }
+        }
+        mlUnlock(st);
+    }
+    void mlClearSlotAnchor(unsigned slot) {
+        if(!ml || slot>=MultiLayerState::kMaxSlots)return;
+        const IOInterruptState st=mlLock();
+        ml->slotAnchors[slot]={};
+        mlUnlock(st);
+    }
+    void mlClearAllSlotAnchors() {
+        if(!ml)return;
+        const IOInterruptState st=mlLock();
+        for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k)ml->slotAnchors[k]={};
+        mlUnlock(st);
+    }
+    uint64_t mlLookupSlotAnchor(const OSObject *surface,const IOMemoryDescriptor *memory) const {
+        if(!ml || !surface || !memory)return 0u;
+        const IOInterruptState st=mlLock();
+        uint64_t anchor=0u;
+        for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
+            if(ml->slotAnchors[k].surface==surface && ml->slotAnchors[k].memory==memory) {
+                anchor=ml->slotAnchors[k].anchorPhysical;
+                break;
+            }
+        }
+        mlUnlock(st);
+        return anchor;
+    }
     bool mlIsLiveRequest(const OriginalLegacySwapRequest *r) const {
         return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest || r==pendingSwapRequest());
     }
@@ -796,9 +838,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void mlRemoveValidated(const OriginalLegacySwapRequest *request) {
         if(!ml || !request)return;
         const IOInterruptState st=mlLock();
+        bool removed=false;
         for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
-            if(ml->plans[i].valid && ml->plans[i].request==request)ml->plans[i]={};
+            if(ml->plans[i].valid && ml->plans[i].request==request){ml->plans[i]={};removed=true;}
         }
+        if(removed && directBoot)mlSyncValidatedStateLocked();
         mlUnlock(st);
     }
     unsigned mlValidatedCount() const {
@@ -902,13 +946,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mlUnlock(st);
         return found;
     }
-    void mlSyncValidatedState() {
-        if(!ml)return;
-        const IOInterruptState st=mlLock();
+    void mlSyncValidatedStateLocked() {
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->curLayerState[l];
         ml->valBackground=ml->curBackground;
-        // Replay any remaining queued plans in validation order so failed swaps never leave stale
-        // unlatched layer/UBWC state in valLayerState while later queued swaps remain valid.
+        // Replay any remaining queued plans in validation order so failed/pruned/fallback swaps never
+        // leave stale unlatched layer/UBWC state in valLayerState while later queued swaps remain valid.
         uint64_t lastSeq=0u;
         for(unsigned step=0;step<MultiLayerState::kPlanSlots;++step) {
             int best=-1;
@@ -923,6 +965,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             mlApplyPlanToValStateLocked(ml->plans[best],true);
             lastSeq=bestSeq;
         }
+    }
+    void mlSyncValidatedState() {
+        if(!ml)return;
+        const IOInterruptState st=mlLock();
+        mlSyncValidatedStateLocked();
         mlUnlock(st);
     }
     bool mlIsQueuedSwap(const OriginalLegacySwapRequest *r) const {
@@ -939,12 +986,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!ml)return;
         const uint64_t now=nowUs();
         const IOInterruptState st=mlLock();
+        bool pruned=false;
         for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
             const OriginalLegacySwapRequest *r=ml->plans[i].request;
             if(!ml->plans[i].valid || !r || !ml->plans[i].validatedAtUs || now<=ml->plans[i].validatedAtUs+20000ull)continue;
             if(mlIsLiveRequest(r) || mlIsQueuedSwap(r))continue;
             ml->plans[i]={};
+            pruned=true;
         }
+        if(pruned)mlSyncValidatedStateLocked();
         mlUnlock(st);
     }
     void mlReleaseReservations() {
@@ -1548,6 +1598,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(pick<0)return -1;
         DirectSlot &slot=pool[pick];
         if(slot.surface) {
+            if(ml)mlClearSlotAnchor(unsigned(pick));
             if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),0u);
             if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}
             else if(slot.memory){slot.memory->complete();}
@@ -1606,6 +1657,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t midPa=count?directPages[count/2]:0;
         const uint64_t lastPa=count?directPages[count-1]:0;
         slot={surface,memory,compMem,iova,count,directClock,firstPa,midPa,lastPa,anchorPa,ubwc};
+        if(ml && anchorPa && !(anchorPa&0xfff))mlSetSlotAnchor(unsigned(pick),surface,memory,anchorPa);
         if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),anchorPa);
         native_legacy_direct[1]=native_legacy_direct[1]+1;
         return pick;
@@ -2280,6 +2332,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         const int prevShown=shownSlot;
         if(ml) {
+            const IOInterruptState st=mlLock();
             for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                 ml->shownSlots[l]=ml->pendingSlots[l];
                 ml->pendingSlots[l]=-1;
@@ -2289,6 +2342,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             ml->reservedSlotMask=0u;
             ml->pendingHasCounter=false;
             ml->pendingActiveCount=0u;
+            mlUnlock(st);
             shownSlot=ml->shownSlots[0];
             pendingSlot=-1;
         } else {
@@ -2346,9 +2400,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         flip(bootIova,bootStride);
         hasBackendLayout=false;
-        directBoot=true;
         shownSlot=-1;
         if(ml) {
+            const IOInterruptState st=mlLock();
+            directBoot=true;
             for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                 ml->shownSlots[l]=-1;
                 ml->pendingSlots[l]=-1;
@@ -2361,6 +2416,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             ml->reservedSlotMask=0u;
             ml->pendingHasCounter=false;
             ml->pendingActiveCount=0u;
+            mlSyncValidatedStateLocked();
+            mlUnlock(st);
+        } else {
+            directBoot=true;
         }
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
@@ -2492,6 +2551,7 @@ public:
             for(auto &tk:d->takenSwaps)tk={};
             if(d->ml) {
                 d->resetMultiLayerOnCancel();
+                d->mlClearAllSlotAnchors();
                 for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
                     if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);
                     DirectSlot &s=d->ml->slots[k];
@@ -2503,6 +2563,7 @@ public:
                         s={};
                     }
                 }
+                const IOInterruptState st=d->mlLock();
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                     d->ml->shownSlots[l]=-1;
                     d->ml->curLayerState[l]={};
@@ -2510,6 +2571,7 @@ public:
                     d->ml->valLayerState[l]={};
                 }
                 d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;
+                d->mlUnlock(st);
             } else {
                 for(unsigned k=0;k<kDirectSlots;++k) {
                     if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);
@@ -2799,20 +2861,25 @@ public:
                     vsyncPllAnchor=0;
                     if(phase1)lastConfirmedLatchUs=0;
                     (void)ops->blank(ops->context,true);
-                    directBoot=true;
                     shownSlot=-1;
-                    for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-                        ml->shownSlots[l]=-1;
-                        ml->pendingSlots[l]=-1;
-                        ml->stagedSlots[l]=-1;
-                        ml->curLayerState[l]={};
-                        ml->nextLayerState[l]={};
+                    {
+                        const IOInterruptState st=mlLock();
+                        directBoot=true;
+                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                            ml->shownSlots[l]=-1;
+                            ml->pendingSlots[l]=-1;
+                            ml->stagedSlots[l]=-1;
+                            ml->curLayerState[l]={};
+                            ml->nextLayerState[l]={};
+                        }
+                        ml->curBackground=0u;
+                        ml->nextBackground=0u;
+                        ml->reservedSlotMask=0u;
+                        ml->pendingHasCounter=false;
+                        ml->pendingActiveCount=0u;
+                        mlSyncValidatedStateLocked();
+                        mlUnlock(st);
                     }
-                    ml->curBackground=0u;
-                    ml->nextBackground=0u;
-                    ml->reservedSlotMask=0u;
-                    ml->pendingHasCounter=false;
-                    ml->pendingActiveCount=0u;
                     if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
                 } else {
                     directToBoot();
@@ -2843,7 +2910,11 @@ public:
             native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};
             if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(flipLayers(empty,0u,plan.background)) {
-                directBoot=false;
+                {
+                    const IOInterruptState st=mlLock();
+                    directBoot=false;
+                    mlUnlock(st);
+                }
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->nextLayerState[l]={};}
                 ml->nextBackground=plan.background;
                 ml->pendingActiveCount=0u;
@@ -2969,7 +3040,11 @@ public:
             if(flipLayers(descs,native_dpu::kMaxLayers,plan.background)) {
                 // Backend present() published armed keys; release preparing reservations now.
                 mlReleaseReservations();
-                directBoot=false;
+                {
+                    const IOInterruptState st=mlLock();
+                    directBoot=false;
+                    mlUnlock(st);
+                }
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                     ml->pendingSlots[l]=slots[l];
                     if(descs[l].active) {
@@ -3646,17 +3721,22 @@ public:
                             }
                             // Match directSlot()/kickOnceMultiLayer() UBWC resolution without allocating slots or touching HW:
                             // query registered UBWC metadata so dry[l].ubwc/stride/mrEligible and hard-reject checks match 1:1.
+                            // Reuse ml->slotAnchors[] (1:1 lifetime with retained ml->slots[]) so steady-state 120 Hz swaps on
+                            // companion-UBWC surfaces avoid 0->1->0 VM UPL prepare()/complete() churn while still observing live UBWC changes.
                             native_dpu::UbwcInfo ubwc={};
                             if(backendActive && &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
                                &native_dpu_retain_ubwc_companion && &native_dpu_query_ubwc_surface) {
-                                if(memory->prepare()!=kIOReturnSuccess) {
-                                    reason=4;layersOk=false;
-                                    native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
-                                    break;
+                                addr64_t anchorPa=mlLookupSlotAnchor(surf,memory);
+                                if(!anchorPa) {
+                                    if(memory->prepare()!=kIOReturnSuccess) {
+                                        reason=4;layersOk=false;
+                                        native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
+                                        break;
+                                    }
+                                    IOByteCount seg0Len=0;
+                                    anchorPa=memory->getPhysicalSegment(0,&seg0Len,kIOMemoryMapperNone);
+                                    memory->complete();
                                 }
-                                IOByteCount seg0Len=0;
-                                const addr64_t anchorPa=memory->getPhysicalSegment(0,&seg0Len,kIOMemoryMapperNone);
-                                memory->complete();
                                 if(anchorPa && !(anchorPa&0xfff)) {
                                     uint32_t uTotal=0,uOff=0,uPitch=0,uFlag=0;
                                     if(native_dpu_query_ubwc_surface(anchorPa,&uTotal,&uOff,&uPitch,&uFlag)) {
