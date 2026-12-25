@@ -23,19 +23,25 @@ def extract(start_marker, end_marker):
     return text[s:e].replace(' override', '')
 
 ml_types_and_helpers = extract('    struct MultiLayerLayerPlan {', '    IOMemoryMap *mdpMap=nullptr;')
+hw_vblank_method = extract('    void hwVblankTick() {', '    static constexpr uint32_t kVig[2]=')
 flip_layers_method = extract('    // Multi-layer DPU backend flip:', '    static bool validUbwcCoverage(')
 direct_slot_method = extract('    static bool validUbwcCoverage(', '    // Multi-layer GPU fence wait')
+fence_tick_method = extract('    void fenceTick(bool fromIrq=false) {', '    void flipStagedNow() {')
 latch_tick_method = extract('    void latchTick() {', '    // Back to the boot loader')
 direct_to_boot_method = extract('    void directToBoot() {', '    bool vsyncWanted() const {')
+vsync_tick_method = extract('    void vsyncTick() {', '    void startVsync() {')
 kick_ml_method = extract('    // Multi-layer direct scanout execution path.', '    void kickOnce() {')
-validate_ml_method = extract('    bool validateSwapMultiLayer(', '    bool validateSwap(')
+validate_ml_method = extract('    bool mlBuildSwapPlan(', '    bool validateSwap(')
 
 methods_code = '\n'.join([
     ml_types_and_helpers,
+    hw_vblank_method,
     flip_layers_method,
     direct_slot_method,
+    fence_tick_method,
     latch_tick_method,
     direct_to_boot_method,
+    vsync_tick_method,
     kick_ml_method,
     validate_ml_method,
 ]).replace('__asm__ volatile("dsb sy" ::: "memory");', '')
@@ -184,6 +190,7 @@ static bool nativeReadSurfaceVideo(OSObject *, uint32_t, const native_dpu::Geome
 static uint32_t native_legacy_formats[10];
 static uint32_t native_legacy_swapstat[16];
 static uint32_t native_legacy_direct[14];
+static uint64_t native_legacy_e1_stats[16];
 static uint32_t native_legacy_panel_off;
 static bool gPanelBlanked = false;
 static const NativeDpuBackendOps *gDpuBackendOps = nullptr;
@@ -191,6 +198,15 @@ static PE_Video gVideo = {};
 static uint32_t gMappedSlotMask = 0;
 static uint32_t gLastBootFlipIova = 0, gLastBootFlipStride = 0;
 static unsigned gBootFlipCalls = 0;
+static unsigned gLastValReason = 99;
+static bool gLastValAccepted = false;
+static unsigned gStandbyNotifyOff = 0, gStandbyNotifyOn = 0;
+static unsigned gStandbyWaitAwakeCalls = 0;
+static unsigned gStandbyOrderSeq = 0, gWaitAwakeSeq = 0, gBlankFalseSeq = 0, gFrameCounterSeq = 0;
+static unsigned gVblankArmTrue = 0, gVblankArmFalse = 0;
+static bool gVblankHwArmed = false;
+static uint64_t gHwVblankLastAbs = 0;
+static unsigned gVsyncNotifyCalls = 0, gVsyncObservedLast = 99;
 
 static struct BackendMock {
     unsigned presentCalls = 0;
@@ -251,9 +267,21 @@ static uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *, unsigned cou
     gMappedSlotMask |= (1u << slot);
     return 0x10000000U + slot * 0x04000000U;
 }
-static void sheng_dpu_vblank_arm(bool) {}
-static void sheng_display_standby_notify(bool) {}
-static void sheng_display_standby_wait_awake(void) {}
+static void sheng_dpu_vblank_arm(bool on) {
+    gVblankHwArmed = on;
+    if (on) ++gVblankArmTrue; else ++gVblankArmFalse;
+}
+static uint64_t sheng_dpu_vblank_last_abs(void) { return gHwVblankLastAbs; }
+static void sheng_display_standby_notify(bool off) {
+    if (off) ++gStandbyNotifyOff; else ++gStandbyNotifyOn;
+}
+static void sheng_display_standby_wait_awake(void) {
+    ++gStandbyWaitAwakeCalls;
+    gWaitAwakeSeq = ++gStandbyOrderSeq;
+}
+static void native_adreno_disarm_display_watch(void) {}
+static void native_legacy_vsync_notify(void *, uint64_t, uint64_t, uint64_t) { ++gVsyncNotifyCalls; }
+static void native_legacy_vsync_observed(unsigned ev, unsigned) { gVsyncObservedLast = ev; }
 static int PE_current_console(PE_Video *v) { *v = gVideo; return 0; }
 static bool PE_parse_boot_argn(const char *, void *out, int len) {
     assert(len == 4);
@@ -263,11 +291,18 @@ static bool PE_parse_boot_argn(const char *, void *out, int len) {
 }
 static uint64_t gNowUs = 1000;
 static uint64_t mach_absolute_time() { return gNowUs * 24ULL; }
+#if !defined(NATIVE_LEGACY_MACOS) || !NATIVE_LEGACY_MACOS
+static uint64_t mach_continuous_time() { return gNowUs * 24ULL; }
+#endif
 static void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *outNs) { *outNs = (abs * 1000ULL) / 24ULL; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *outAbs) { *outAbs = (ns * 24ULL) / 1000ULL; }
 static bool native_legacy_prepare_scanout() { return true; }
 static void native_legacy_swap_stage(unsigned) {}
 static void native_legacy_frame_observed(unsigned, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {}
-static void native_legacy_swap_validation_observed(bool, unsigned, const void *, const void *) {}
+static void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *, const void *) {
+    gLastValAccepted = accepted;
+    gLastValReason = reason;
+}
 static void native_legacy_surface_rejected(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t) {}
 static void native_legacy_transfer_observed(IOReturn, const void *, uint64_t) {}
 static void noteSurface(OSObject *, IOMemoryDescriptor *) {}
@@ -314,7 +349,10 @@ static bool mockPollLatched(void *, uint64_t *outConfirmAbs) {
     return true;
 }
 static void mockScanoutReleased(void *) { ++gB.scanoutReleasedCalls; }
-static uint32_t mockFrameCounter(void *) { return gB.fc; }
+static uint32_t mockFrameCounter(void *) {
+    gFrameCounterSeq = ++gStandbyOrderSeq;
+    return gB.fc;
+}
 static void mockReserveScanout(void *, const native_dpu::SurfaceKey *, uint32_t count) {
     ++gB.reserveCalls;
     gB.lastReserveCount = count;
@@ -322,6 +360,7 @@ static void mockReserveScanout(void *, const native_dpu::SurfaceKey *, uint32_t 
 static bool mockBlank(void *, bool on) {
     ++gB.blankCalls;
     gB.lastBlank = on;
+    if (!on) gBlankFalseSeq = ++gStandbyOrderSeq;
     if (on) {
         gB.pendingFlushMask = (1u << 17) | (1u << 6);
         gB.ctlFlushReg = gB.pendingFlushMask;
@@ -333,7 +372,12 @@ static bool mockBlank(void *, bool on) {
     return true;
 }
 
-struct Timer { void cancelTimeout() {} };
+struct Timer {
+    unsigned cancels = 0;
+    uint64_t lastWake = 0;
+    void cancelTimeout() { ++cancels; }
+    void wakeAtTime(uint64_t t) { lastWake = t; }
+};
 
 struct Display {
     static constexpr uint32_t kBootIova = 0xb8000000U, kBootStride = 0x2fa0U, kCtlFlush = 0x15018U;
@@ -343,21 +387,29 @@ struct Display {
     bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, shadowValid = false;
     bool directOn = true, directBoot = false, backendActive = true, hasBackendLayout = false, gopHwVblank = false, phase1 = false, latchCoarseWake = false;
     bool gopVsyncPll = false, timedKickDeferred = false, stagedReady = false, hasPrevConfirmedHash = false;
+    bool vsyncArmed = false, mockVsyncWanted = false, fenceWatchArmed = false, fenceCaptured = false, fenceSlow = false;
     int shownSlot = -1, pendingSlot = -1, stagedSlot = -1;
-    uint32_t shownStride = 0, pendingObs5FrameId = 0, pendingFenceWaitUs = 0, obsContentGen = 0;
+    uint32_t shownStride = 0, pendingObs5FrameId = 0, pendingFenceWaitUs = 0, obsContentGen = 0, hwVblankWatchdogMisses = 0;
+    uint32_t fenceTarget = 0, fenceTarget1 = 0;
     uint8_t pendingDigestFlags = 0;
     unsigned vsyncHz = 120u;
     uint64_t directClock = 0, traceNextRequest = 0, latchStart = 0, vsyncPllAnchor = 0, lastConfirmedLatchUs = 0;
-    uint64_t vsyncInterval = 200000ULL, measuredPeriod = 0, lastConfirmedLatchAbs = 0;
-    uint64_t latchCoarseOvershoots = 0, obsValidatedUs = 0, pendingFlipSubmitUs = 0, pendingContentHash = 0, prevConfirmedHash = 0;
+    uint64_t vsyncInterval = 200000ULL, vsyncNext = 0, vsyncPllMaxSlew = 12000ULL, measuredPeriod = 0, lastConfirmedLatchAbs = 0;
+    uint64_t latchCoarseOvershoots = 0, obsValidatedUs = 0, pendingFlipSubmitUs = 0, pendingContentHash = 0, prevConfirmedHash = 0, fenceSince = 0;
     native_timed_present::PeriodEstimator periodEst = {};
+    // Mock IOMFB pending queue (supports both TAILQ_INSERT_TAIL and macOS TAILQ_INSERT_HEAD priority preemption!)
+    std::vector<const OriginalLegacySwapRequest *> mockQueue;
+    const OriginalLegacySwapRequest *mockCurrent = nullptr;
+    bool forceRetireFail = false;
     const OriginalLegacySwapRequest *pendingReq = nullptr;
     const OriginalLegacySwapRequest *latchRequest = nullptr;
     const OriginalLegacySwapRequest *fenceFor = nullptr;
     const OriginalLegacySwapRequest *gpuRequest = nullptr;
     const OriginalLegacySwapRequest *stagedRequest = nullptr;
-    Timer latchTimerObj;
+    Timer latchTimerObj, vsyncTimerObj, fenceTimerObj;
     Timer *latchTimer = &latchTimerObj;
+    Timer *vsyncTimer = &vsyncTimerObj;
+    Timer *fenceTimer = &fenceTimerObj;
     native_dpu::FetchLayout lastBackendLayout = {};
     native_display::ScanReturn scanReturn;
     native_display::SnapshotPin snapshotPin;
@@ -393,20 +445,64 @@ struct Display {
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     static uint32_t halfOfferFormat() { return NGP_RGBA16F_LINEAR; }
     uint64_t nowUs() const { return gNowUs; }
-    const OriginalLegacySwapRequest *pendingSwapRequest() const { return pendingReq; }
-    const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *) const { return nullptr; }
+    const OriginalLegacySwapRequest *pendingSwapRequest() const {
+        return !mockQueue.empty() ? mockQueue.front() : pendingReq;
+    }
+    mutable unsigned queuedAfterCalls = 0;
+    const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *r) const {
+        ++queuedAfterCalls;
+        if (!r || mockQueue.empty()) return nullptr;
+        for (size_t i = 0; i + 1 < mockQueue.size(); ++i) {
+            if (mockQueue[i] == r) return mockQueue[i + 1];
+        }
+        return nullptr;
+    }
+    bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *r) {
+        if (!r || mockCurrent) return false;
+        if (!mockQueue.empty()) {
+            if (mockQueue.front() != r) return false;
+            mockQueue.erase(mockQueue.begin());
+            mockCurrent = r;
+            return true;
+        }
+        if (pendingReq == r) {
+            pendingReq = nullptr;
+            mockCurrent = r;
+            return true;
+        }
+        return false;
+    }
+    bool vsyncWanted() const { return mockVsyncWanted; }
+    void disarmFenceWatch() { fenceWatchArmed = false; }
+    void advanceStagedFence() {}
     uint64_t traceId(const OriginalLegacySwapRequest *) const { return 1; }
     uint64_t seqOf(const OriginalLegacySwapRequest *) const { return 0; }
     void confirmObservedLatch(uint64_t) {}
     void flipStagedNow() {}
     void kickSwapQueue() { ++kickCalls; }
     bool retireSwap(const OriginalLegacySwapRequest *r, bool, uint64_t) {
+        if (forceRetireFail) return false;
+        if (ml && ml->activeRequest == r) {
+            if (mockCurrent != r) { ml->activeRequest = nullptr; return false; }
+            ml->activeRequest = nullptr;
+            mockCurrent = nullptr;
+        } else if (!mockQueue.empty()) {
+            if (!activateOnlyPendingSwap(r)) return false;
+            mockCurrent = nullptr;
+        }
         ++retireCalls;
         removeValidated(r);
         return true;
     }
     void stat(unsigned i) { ++native_legacy_swapstat[i]; }
-    void note(unsigned, int, const OriginalLegacySwapRequest *) {}
+    void note(unsigned, int, const OriginalLegacySwapRequest *r) {
+        if (r) {
+            /* Mirror real note() gpu-trace dereference so ASan catches any UAF on freed latchRequest! */
+            OSObject *s = nullptr;
+            std::memcpy(&s, r->raw + kRequestSurfaces, sizeof(s));
+            (void)s;
+        }
+    }
     void noteFlipDelay(const OriginalLegacySwapRequest *) {}
     void noteScanTaken(const OriginalLegacySwapRequest *, const void *) {}
     void removeValidated(const OriginalLegacySwapRequest *r) { if (ml) mlRemoveValidated(r); }
@@ -668,6 +764,7 @@ int main() {
     const unsigned blankBefore = gB.blankCalls;
     auto reqBlackBlank = makeMlReq(noSurfs, sRects, dRects, 0x8000000fU, 0x8000000fU, 0xff000000U);
     assert(d.validateSwapMultiLayer(&reqBlackBlank));
+    assert(gLastValAccepted && gLastValReason == 5u && gPanelBlanked && native_legacy_panel_off == 1u);
     assert(d.kickOnceMultiLayer(&reqBlackBlank));
     assert(gBootFlipCalls == bootFlipsBeforeBlank); // NO redundant directToBoot flip racing ops->blank(true)!
     assert(gB.blankCalls == blankBefore + 1 && gB.lastBlank);
@@ -676,10 +773,18 @@ int main() {
     std::memcpy(&blankPx, bootFb.data(), 4);
     assert(blankPx == 0xff000000U);
 
-    /* Wake from blank into a 0-layer solid-color backdrop -> calls blank(false), samples frameCounter, forces full program! */
+    /* Wake from blank into a 0-layer non-black solid-color backdrop:
+       - MUST report reason==0 (NOT reason==5!), keeping backlight on, clearing gPanelBlanked & native_legacy_panel_off,
+         and notifying standby awake!
+       - MUST call sheng_display_standby_wait_awake() BEFORE ops->blank(false) and ops->frameCounter()! */
+    const unsigned standbyWakeBefore = gStandbyNotifyOn;
+    gStandbyOrderSeq = gWaitAwakeSeq = gBlankFalseSeq = gFrameCounterSeq = 0;
     auto reqSolidWake = makeMlReq(noSurfs, sRects, dRects, 0x80000000U, 0x80000000U, 0xff223344U);
     assert(d.validateSwapMultiLayer(&reqSolidWake));
+    assert(gLastValAccepted && gLastValReason == 0u && !gPanelBlanked && native_legacy_panel_off == 0u);
+    assert(gStandbyNotifyOn == standbyWakeBefore + 1);
     assert(d.kickOnceMultiLayer(&reqSolidWake));
+    assert(gWaitAwakeSeq > 0 && gWaitAwakeSeq < gBlankFalseSeq && gBlankFalseSeq < gFrameCounterSeq);
     assert(gB.blankCalls == blankBefore + 2 && !gB.lastBlank);
     assert(!gB.lastFastFlip && gB.lastBg == 0xff223344U && !d.hasBackendLayout);
     assert(d.latchRequest == &reqSolidWake && state.pendingHasCounter && state.pendingStartCounter == 107);
@@ -751,6 +856,173 @@ int main() {
     gB.ubwcForceRetainFail = true;
     assert(d.directSlot(&ubwcBadSurf, &ubwcBad, 256, 256, false) == -2);
 
+    /* 8. Regression: macOS TAILQ_INSERT_HEAD priority cursor preemption during latchRequest wait!
+       On macOS 26C5035r with CursorPlane=1, cursor swaps prepend to the head of IOMFB's pending queue while
+       desktopA is awaiting VBlank latch. Submit-time activateOnlyPendingSwap moves desktopA to current_swap,
+       so cursorB prepending to head NEVER prevents desktopA from retiring cleanly! */
+    auto reqDeskA = makeMlReq(lSurfs, sRects, dRects, 0x80000003U, 0x80000000U, 0xff000000U);
+    auto reqCurB = makeMlReq(only01, sRects, dRects, 0x00000002U, 0x00000000U, 0);
+    d.mockQueue.clear();
+    d.mockCurrent = nullptr;
+    assert(d.validateSwapMultiLayer(&reqDeskA));
+    d.mockQueue.push_back(&reqDeskA);
+    assert(d.kickOnceMultiLayer(&reqDeskA));
+    assert(d.latchRequest == &reqDeskA);
+    /* Cursor priority swap arrives during latch wait and prepends to HEAD of pending queue! */
+    assert(d.validateSwapMultiLayer(&reqCurB));
+    d.mockQueue.insert(d.mockQueue.begin(), &reqCurB);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    /* Submit-time commit moved reqDeskA to mockCurrent; head is reqCurB! */
+    assert(state.activeRequest == &reqDeskA && d.mockCurrent == &reqDeskA);
+    assert(d.mockQueue.size() == 1 && d.mockQueue.front() == &reqCurB);
+    const unsigned retBeforePreempt = d.retireCalls;
+    gB.fc = 109; gB.ctlFlushReg = 0u; gNowUs += 1000;
+    d.latchTick();
+    /* reqDeskA MUST retire cleanly despite reqCurB at queue head, leaving ZERO zombies! */
+    assert(d.retireCalls == retBeforePreempt + 1);
+    assert(d.mockCurrent == nullptr && state.activeRequest == nullptr);
+    assert(d.mockQueue.size() == 1 && d.mockQueue.front() == &reqCurB);
+    /* Now kick & latch reqCurB cleanly too! */
+    assert(d.kickOnceMultiLayer(&reqCurB));
+    assert(state.activeRequest == &reqCurB && d.mockCurrent == &reqCurB);
+    gB.fc = 110; gB.ctlFlushReg = 0u; gNowUs += 1000;
+    d.latchTick();
+    assert(d.retireCalls == retBeforePreempt + 2 && d.mockQueue.empty() && d.mockCurrent == nullptr);
+#else
+    /* Non-macOS path: if retireSwap fails while reqDeskA is still queued behind reqCurB,
+       latchTick() MUST NOT erase reqDeskA from validated[] (prevents HoL zombie deadlock!). */
+    const unsigned retBeforePreempt = d.retireCalls;
+    gB.fc = 109; gB.ctlFlushReg = 0u; gNowUs += 1000;
+    d.latchTick();
+    assert(d.retireCalls == retBeforePreempt); // reqCurB was ahead of reqDeskA in non-macOS mode
+    assert(d.mlIsValidated(&reqDeskA));        // MUST remain validated while still queued!
+    /* Pop reqCurB cleanly, then reqDeskA stays validated and retires! */
+    assert(d.kickOnceMultiLayer(&reqCurB));
+    gB.fc = 110; gB.ctlFlushReg = 0u; gNowUs += 1000;
+    d.latchTick();
+    assert(d.mockQueue.size() == 1 && d.mockQueue.front() == &reqDeskA);
+    assert(d.mlIsValidated(&reqDeskA));
+    assert(d.kickOnceMultiLayer(&reqDeskA));
+    gB.fc = 111; gB.ctlFlushReg = 0u; gNowUs += 1000;
+    d.latchTick();
+    assert(d.mockQueue.empty());
+#endif
+
+    /* 9. Regression: priority cursor preemption during GPU fence wait (fenceTick) releases reservations & kicks new head! */
+    d.gpuLayersReady = false;
+    auto reqFenceDesk = makeMlReq(lSurfs, sRects, dRects, 0x00000004U, 0x00000000U, 0); // scaled L2 -> sets reserveScanout
+    assert(d.validateSwapMultiLayer(&reqFenceDesk));
+    d.mockQueue.push_back(&reqFenceDesk);
+    assert(d.kickOnceMultiLayer(&reqFenceDesk));
+    assert(d.transferred && state.reservedSlotMask != 0u);
+    d.fenceFor = &reqFenceDesk;
+    /* Priority cursor prepends ahead of fenceFor! */
+    d.mockQueue.insert(d.mockQueue.begin(), &reqCurB);
+    const unsigned kicksBeforeFence = d.kickCalls;
+    d.fenceTick(true);
+    assert(d.fenceFor == nullptr && state.reservedSlotMask == 0u && !d.transferred);
+    assert(d.kickCalls == kicksBeforeFence + 1);
+    d.gpuLayersReady = true;
+    d.mockQueue.clear();
+    d.removeValidated(&reqFenceDesk);
+
+    /* 10. Regression: mlAdoptUnvalidatedSwap handles an unvalidated all-NULL L1-disable/empty swap at head! */
+    auto reqUnvalDisableL1 = makeMlReq(noSurfs, sRects, dRects, 0x00000002U, 0x00000000U, 0);
+    assert(!d.mlIsValidated(&reqUnvalDisableL1));
+    assert(d.mlAdoptUnvalidatedSwap(&reqUnvalDisableL1));
+    assert(d.mlIsValidated(&reqUnvalDisableL1));
+    d.mockQueue.push_back(&reqUnvalDisableL1);
+    assert(d.kickOnceMultiLayer(&reqUnvalDisableL1));
+    assert(gB.lastActiveMask == 0x01U); // L0 kept active, L1 cleanly disabled!
+    gB.fc = 112; gB.ctlFlushReg = 0u; gNowUs += 1000;
+    d.latchTick();
+    assert(d.mockQueue.empty());
+
+    /* 11. Regression: latchCanceled (clear_up_swap_queue_gated during in-flight latch) keeps pendingSlots pinned until
+           hardware confirms latch, promotes shownSlots, skips retireSwap, AND NEVER dereferences the freed latchRequest!
+           Heap-allocate and delete reqCancelLatch before latchTick() so ASan catches any UAF (e.g. SwapInfoA or note()). */
+    auto *reqCancelLatch = new OriginalLegacySwapRequest(makeMlReq(lSurfs, sRects, dRects, 0x00000003U, 0x00000000U, 0));
+    assert(d.validateSwapMultiLayer(reqCancelLatch));
+    d.mockQueue.push_back(reqCancelLatch);
+    assert(d.kickOnceMultiLayer(reqCancelLatch));
+    assert(d.latchRequest == reqCancelLatch);
+    state.latchCanceled = true;
+    state.activeRequest = nullptr;
+    d.mockQueue.clear();
+    d.mockCurrent = nullptr;
+    delete reqCancelLatch; // Simulates IOMobileFramebufferLegacy::clear_up_swap_queue_gated() freeing the canceled request!
+    const unsigned retBeforeCancel = d.retireCalls;
+    const unsigned kickBeforeCancel = d.kickCalls;
+    gB.fc = 113; gB.ctlFlushReg = 0u; gNowUs += 1000;
+    d.latchTick();
+    assert(!state.latchCanceled && d.latchRequest == nullptr && !d.transferred);
+    assert(d.retireCalls == retBeforeCancel); // MUST NOT retire already-cancelled swap!
+    assert(d.kickCalls == kickBeforeCancel + 1);
+
+    /* 12. Regression: gop-timed-present=1 + !vsyncWanted() MUST flush timedKickDeferred and MUST NOT disarm HW VBlank while deferred! */
+    d.gopHwVblank = true;
+    d.vsyncArmed = true;
+    d.mockVsyncWanted = false;
+    d.timedKickDeferred = true;
+    d.latchRequest = nullptr;
+    gVblankHwArmed = true;
+    const unsigned kicksBeforeVb = d.kickCalls;
+    d.hwVblankTick();
+    assert(!d.timedKickDeferred && !d.vsyncArmed);
+    assert(d.kickCalls == kicksBeforeVb + 1); // flushed deferred timed kick!
+    assert(!gVblankHwArmed);                  // disarmed only AFTER timedKickDeferred cleared!
+
+    /* Same check for vsyncTick() when vsyncWanted() turned false while timedKickDeferred was set. */
+    d.vsyncArmed = true;
+    d.mockVsyncWanted = false;
+    d.timedKickDeferred = true;
+    const unsigned kicksBeforeVs = d.kickCalls;
+    d.vsyncTick();
+    assert(!d.timedKickDeferred && d.kickCalls == kicksBeforeVs + 1);
+
+    /* Watchdog vsyncTick() recovery when gopHwVblank=true MUST re-arm HW VBlank, and after 2 consecutive misses
+       MUST fall back to full vsyncNext cadence instead of degrading permanently to 40 Hz (25 ms)! */
+    d.vsyncArmed = true;
+    d.mockVsyncWanted = true;
+    d.hwVblankWatchdogMisses = 0;
+    gVblankHwArmed = false;
+    const unsigned armTrueBefore = gVblankArmTrue;
+    d.vsyncTick();
+    assert(gVblankHwArmed && gVblankArmTrue == armTrueBefore + 1);
+    assert(d.hwVblankWatchdogMisses == 1u);
+    d.vsyncTick();
+    assert(d.hwVblankWatchdogMisses == 2u && d.vsyncTimerObj.lastWake == d.vsyncNext);
+    d.hwVblankTick();
+    assert(d.hwVblankWatchdogMisses == 0u); // HW VBlank recovery resets watchdog miss counter!
+
+    /* 13. Regression: off-workloop validateSwapMultiLayer() full-table eviction MUST NEVER walk swapQueue via queuedAfter()! */
+    std::vector<OriginalLegacySwapRequest> floodReqs(Display::MultiLayerState::kPlanSlots + 2);
+    d.mockQueue.clear();
+    d.mockQueue.push_back(&reqDeskA);
+    d.mockQueue.push_back(&reqCurB);
+    d.queuedAfterCalls = 0;
+    for (auto &fr : floodReqs) {
+        fr = makeMlReq(lSurfs, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&fr));
+    }
+    assert(d.queuedAfterCalls == 0u); // ZERO off-workloop TAILQ dereferences!
+    for (auto &fr : floodReqs) d.removeValidated(&fr);
+    d.mockQueue.clear();
+
+    /* 14. Regression: directToBoot() and black blank MUST NOT clobber valLayerState when a newer swap is already validated! */
+    auto reqBlackA = makeMlReq(noSurfs, sRects, dRects, 0x8000000fU, 0x8000000fU, 0xff000000U);
+    auto reqNextActive = makeMlReq(lSurfs, sRects, dRects, 0x80000003U, 0x80000000U, 0xff000000U);
+    assert(d.validateSwapMultiLayer(&reqBlackA));
+    assert(d.validateSwapMultiLayer(&reqNextActive));
+    assert(state.valLayerState[0].active && state.valLayerState[1].active);
+    assert(d.kickOnceMultiLayer(&reqBlackA));
+    /* reqNextActive is still validated in ml->plans[], so valLayerState[0..1] MUST remain active! */
+    assert(state.valLayerState[0].active && state.valLayerState[1].active);
+    d.directBoot = false;
+    d.directToBoot();
+    assert(state.valLayerState[0].active && state.valLayerState[1].active);
+    d.removeValidated(&reqNextActive);
+
     /* Cleanup allocated mock slots cleanly for LeakSanitizer. */
     for (unsigned k = 0; k < 12; ++k) {
         if (state.slots[k].compMemory) state.slots[k].compMemory->complete();
@@ -758,7 +1030,7 @@ int main() {
     }
     for (auto *s : surfs) delete s;
     for (auto *m : mems) delete m;
-    std::puts("PASS: NativeLegacyDisplay multi-layer frontend (4-layer validate/kick, latchTick frameCounter/pollLatched ordering, cursor/bg latch serialization, UBWC pixelOffset/staleness, rotation transitions, slot mask isolation, blank/wake, directToBoot)");
+    std::puts("PASS: NativeLegacyDisplay multi-layer frontend (4-layer validate/kick, macOS TAILQ_INSERT_HEAD cursor preemption, fenceTick preemption, unvalidated head adoption, latchCanceled SMMU safety, timedKickDeferred vblank flush, reason=0 non-black wake, UBWC staleness, directToBoot)");
     return 0;
 }
 '''
@@ -776,6 +1048,7 @@ with tempfile.TemporaryDirectory(prefix='gop-multilayer-') as directory:
     assert 'setProperty("CursorPlane",1ULL,32);' in text, 'FAIL: missing CursorPlane=1 property for macOS multi-layer'
     assert 'removeProperty("CursorPlane");' in text, 'FAIL: missing removeProperty("CursorPlane") in publishOneLayer'
     assert 'setProperty("PreferredTimingElements",timings)' in text, 'FAIL: missing PreferredTimingElements'
+    assert 'if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);' in text, 'FAIL: setPowerState(0) must not set gPanelBlanked=true'
     assert 'bool are_timings_enabled() const override' in text, 'FAIL: missing macOS slot 470 are_timings_enabled'
     assert 'void clear_up_swap_queue_gated() override' in text, 'FAIL: missing macOS slot 471 clear_up_swap_queue_gated'
     assert 'IOReturn getDigitalModeBlock(' in text, 'FAIL: missing macOS slot 333 getDigitalModeBlock'

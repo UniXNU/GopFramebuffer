@@ -763,6 +763,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool pendingHasCounter;
         uint32_t pendingStartCounter;
         uint32_t pendingActiveCount;
+        const OriginalLegacySwapRequest *activeRequest;
+        bool latchCanceled;
         ValidatedPlan plans[kPlanSlots];
         IOSimpleLock *planLock;
     };
@@ -778,7 +780,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(ml && ml->planLock)IOSimpleLockUnlockEnableInterrupt(ml->planLock,st);
     }
     bool mlIsLiveRequest(const OriginalLegacySwapRequest *r) const {
-        return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest || r==pendingSwapRequest());
+        return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest ||
+                     (ml && r==ml->activeRequest) || r==pendingSwapRequest());
     }
     bool mlIsValidated(const OriginalLegacySwapRequest *request) const {
         if(!ml || !request)return false;
@@ -840,13 +843,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mlUnlock(st);
         return id;
     }
-    void mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan) {
+    void mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan,bool updateValState=true,bool onWorkLoop=false,bool updateValOnlyIfEmpty=false) {
         if(!ml || !request)return;
         const uint64_t us=nowUs(),mt=mach_absolute_time();
         const IOInterruptState st=mlLock();
+        bool anyValid=false;
         int slot=-1;
         for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
-            if(ml->plans[i].valid && ml->plans[i].request==request){slot=int(i);break;}
+            if(ml->plans[i].valid) {
+                anyValid=true;
+                if(ml->plans[i].request==request && slot<0)slot=int(i);
+            }
         }
         if(slot<0) {
             for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
@@ -856,7 +863,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(slot<0) {
             uint64_t bestAt=UINT64_MAX;
             for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
-                if(mlIsLiveRequest(ml->plans[i].request))continue;
+                if(mlIsLiveRequest(ml->plans[i].request) || (onWorkLoop && mlIsQueuedSwap(ml->plans[i].request)))continue;
                 if(ml->plans[i].validatedAtUs<bestAt){bestAt=ml->plans[i].validatedAtUs;slot=int(i);}
             }
             if(slot<0)slot=0;
@@ -868,19 +875,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stored.traceReqId=0;
         stored.valid=true;
         ml->plans[slot]=stored;
-        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-            ml->valLayerState[l].active=plan.layers[l].active;
-            if(plan.layers[l].active) {
-                ml->valLayerState[l].format=plan.layers[l].format;
-                ml->valLayerState[l].transfer=plan.layers[l].transfer;
-                ml->valLayerState[l].stride=plan.layers[l].stride;
-                ml->valLayerState[l].geom=plan.layers[l].geom;
-                ml->valLayerState[l].video=plan.layers[l].video;
-            } else {
-                ml->valLayerState[l]={};
+        if(updateValState && (!updateValOnlyIfEmpty || !anyValid)) {
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                ml->valLayerState[l].active=plan.layers[l].active;
+                if(plan.layers[l].active) {
+                    ml->valLayerState[l].format=plan.layers[l].format;
+                    ml->valLayerState[l].transfer=plan.layers[l].transfer;
+                    ml->valLayerState[l].stride=plan.layers[l].stride;
+                    ml->valLayerState[l].geom=plan.layers[l].geom;
+                    ml->valLayerState[l].video=plan.layers[l].video;
+                } else {
+                    ml->valLayerState[l]={};
+                }
             }
+            ml->valBackground=plan.background;
         }
-        ml->valBackground=plan.background;
         mlUnlock(st);
     }
     bool mlCopyValidatedPlan(const OriginalLegacySwapRequest *request,ValidatedPlan *out) const {
@@ -950,6 +959,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         ml->allocatingSlotMask=0u;
         ml->pendingHasCounter=false;
         ml->pendingActiveCount=0u;
+        ml->activeRequest=nullptr;
+        ml->latchCanceled=false;
     }
     bool isSlotPinned(int k) const {
         if(k==shownSlot || k==pendingSlot || k==stagedSlot || snapshotPin.isPinnedSlot(k))return true;
@@ -1116,6 +1127,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool directOn=false,directBoot=true;
     IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
     bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
+    uint32_t hwVblankWatchdogMisses;          // no initializer: zero-allocated by IOKit
     static void hwVblankCallback(void *ctx) {
         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
         if(d && d->vblankWakeSource)d->vblankWakeSource->interruptOccurred(nullptr,nullptr,0);
@@ -1124,6 +1136,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         static_cast<NativeLegacyDisplay *>(owner)->hwVblankTick();
     }
     void hwVblankTick() {
+        hwVblankWatchdogMisses=0;
         const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
         const uint64_t now=hwTs?hwTs:mach_absolute_time();
         if(gopVsyncPll)vsyncPllAnchor=now;
@@ -1140,8 +1153,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             vsyncArmed=false;
             if(vsyncTimer)vsyncTimer->cancelTimeout();
             native_legacy_vsync_observed(2,vsyncHz);
+            if(timedKickDeferred && !latchRequest){timedKickDeferred=false;kickSwapQueue();}
+        } else if(timedKickDeferred && !latchRequest) {
+            timedKickDeferred=false;
+            kickSwapQueue();
         }
-        if(!vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
+        if(!vsyncWanted() && !latchRequest && !timedKickDeferred && &sheng_dpu_vblank_arm) {
             sheng_dpu_vblank_arm(false);
         }
     }
@@ -1170,6 +1187,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(native_timed_present::due(d))return false;
         timedKickDeferred=true;
+        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
         return true;
 #else
         (void)request;
@@ -1382,7 +1400,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(rel.retireRequest) {
                 const auto *req=static_cast<const OriginalLegacySwapRequest *>(rel.retireRequest);
                 const bool retired=d->retireSwap(req,true,rel.retireTime);
-                if(!retired)d->removeValidated(req);
+                if(!retired && (!d->ml || !d->mlIsQueuedSwap(req)))d->removeValidated(req);
                 if(d->stagedRequest) {
                     if(d->stagedReady)d->flipStagedNow();
                 } else {
@@ -1521,7 +1539,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             for(unsigned k=0;k<maxSlots;++k) {
                 if(!(allowedMask & (1u<<k)))continue;
                 if(isSlotPinned(int(k)))continue;
-                if(pick<0 || !pool[k].surface || (pool[pick].surface && pool[k].used<pool[pick].used))pick=int(k);
+                if(pick<0 || (!pool[k].surface && pool[pick].surface) ||
+                   (pool[k].surface && pool[pick].surface && pool[k].used<pool[pick].used))pick=int(k);
             }
         }
         if(pick<0)return -1;
@@ -1594,10 +1613,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         traceGpuComplete=false;
         if(!outE1)outE1=&pendingE1;
         if(count==0u) {
-            if(fenceFor==request) {
+            if(fenceFor) {
                 disarmFenceWatch();
                 if(fenceTimer)fenceTimer->cancelTimeout();
-                fenceFor=nullptr;
+                fenceFor=nullptr;fenceSince=0;fenceCaptured=false;fenceSlow=false;
             }
             *outE1={};
             return true;
@@ -1992,6 +2011,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         if(!latchRequest && !stagedRequest && !snapshotPin.hasDeferredRetire()) {
+            if(ml && fenceFor && pendingSwapRequest()!=fenceFor) {
+                mlReleaseReservations();
+                fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
+            }
             transferred=false;
             kickSwapQueue();
         }
@@ -2148,7 +2171,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 pending=(flush&0x3)!=0;
             }
         }
-        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
+        const bool latchWasCanceled=(ml && ml->latchCanceled);
+        gpuTraceEvent(GpuTraceDisplayLatch,0,latchWasCanceled?0:traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
         if(pending && !late){armLatchTimer(false);return;}
         if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
             ++latchCoarseOvershoots;
@@ -2156,7 +2180,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-        if(!pending) {
+        if(!pending && !latchWasCanceled) {
             if(!late && vsyncInterval) {
                 if(periodEst.observe(latchNow,lastConfirmedLatchAbs,vsyncInterval)) {
                     measuredPeriod=periodEst.measured;
@@ -2274,8 +2298,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             shownSlot=pendingSlot;pendingSlot=-1;
         }
         if(ops && ops->scanoutReleased)ops->scanoutReleased(ops->context);
-        stat(10);note(5,shownSlot,latchRequest);
+        stat(10);note(5,shownSlot,latchWasCanceled?nullptr:latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+        if(latchWasCanceled) {
+            ml->latchCanceled=false;
+            ml->activeRequest=nullptr;
+            transferred=false;
+            timedKickDeferred=false;
+            if(mlValidatedCount()==0u)mlSyncValidatedState();
+            kickSwapQueue();
+            return;
+        }
         const uint64_t confirmedTime=pending?0:latchNow;
         if(snapshotPin.active()) {
             const uint64_t seq=seqOf(request);
@@ -2283,7 +2316,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
         }
         if(!retireSwap(request,true,confirmedTime)) {
-            removeValidated(request);
+            // Never erase a still-queued request's validated plan when a priority swap preempted head,
+            // or the orphaned swap becomes a permanent unvalidated head-of-line zombie.
+            if(!ml || !mlIsQueuedSwap(request))removeValidated(request);
             if(stagedRequest) {
                 if(stagedReady)flipStagedNow();
                 return;
@@ -2340,6 +2375,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             ml->reservedSlotMask=0u;
             ml->pendingHasCounter=false;
             ml->pendingActiveCount=0u;
+            ml->activeRequest=nullptr;
+            ml->latchCanceled=false;
+            if(mlValidatedCount()==0u)mlSyncValidatedState();
         }
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
@@ -2350,7 +2388,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // the last client is removed.
     void armVsync() {
         if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
-        vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
+        vsyncArmed=true;hwVblankWatchdogMisses=0;vsyncNext=mach_absolute_time()+vsyncInterval;
         if(gopHwVblank && &sheng_dpu_vblank_arm) {
             sheng_dpu_vblank_arm(true);
             uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
@@ -2364,7 +2402,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void vsyncTick() {
         vsyncArmed=false;
         if(!vsyncTimer)return;
-        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
+        if(!vsyncWanted()) {
+            native_legacy_vsync_observed(2,vsyncHz);
+            if(timedKickDeferred && !latchRequest){timedKickDeferred=false;kickSwapQueue();}
+            return;
+        }
         const uint64_t now=mach_absolute_time();
         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
         native_legacy_vsync_observed(1,vsyncHz);
@@ -2388,7 +2430,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 vsyncNext+=step;
             }
         }
-        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+        vsyncArmed=true;
+        if(gopHwVblank && &sheng_dpu_vblank_arm) {
+            sheng_dpu_vblank_arm(true);
+            ++hwVblankWatchdogMisses;
+            if(hwVblankWatchdogMisses>=2u) {
+                // HW VBlank stopped firing (e.g. faulted/stalled): preserve full refresh cadence instead of 40 Hz watchdog.
+                vsyncTimer->wakeAtTime(vsyncNext);
+            } else {
+                uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+                vsyncTimer->wakeAtTime(now+wd);
+            }
+        } else {
+            vsyncTimer->wakeAtTime(vsyncNext);
+        }
         if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
     }
     void startVsync() {
@@ -2733,7 +2788,14 @@ public:
         if(!ml || !request)return false;
         if(latchRequest){stat(5);return true;}
         ValidatedPlan plan={};
-        if(!mlCopyValidatedPlan(request,&plan)){removeValidated(request);return true;}
+        if(!mlCopyValidatedPlan(request,&plan)) {
+            if(!mlAdoptUnvalidatedSwap(request) || !mlCopyValidatedPlan(request,&plan)) {
+                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+                transferred=true;
+                finishTransfer(request,true,mach_absolute_time());
+                return true;
+            }
+        }
         // Resolve non-updated layers and background against currently latched state (handles cancelled speculative predecessors).
         if(!plan.bgUpdated)plan.background=ml->curBackground;
         plan.activeMask=0u;
@@ -2791,6 +2853,8 @@ public:
                     ml->reservedSlotMask=0u;
                     ml->pendingHasCounter=false;
                     ml->pendingActiveCount=0u;
+                    ml->activeRequest=nullptr;
+                    ml->latchCanceled=false;
                     if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
                 } else {
                     directToBoot();
@@ -2803,10 +2867,12 @@ public:
                 stat(8);note(8,-1,request);
                 native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
                 finishTransfer(request,false,mach_absolute_time());
+                if(mlValidatedCount()==0u)mlSyncValidatedState();
                 if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
                 return true;
             }
             if(!gpuBypass && !native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
+            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
             if(directBoot) {
                 hasBackendLayout=false;
@@ -2819,7 +2885,6 @@ public:
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
             }
             native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(flipLayers(empty,0u,plan.background)) {
                 directBoot=false;
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->nextLayerState[l]={};}
@@ -2830,7 +2895,11 @@ public:
                 native_legacy_swap_stage(1);
                 native_legacy_direct[0]=native_legacy_direct[0]+1;
                 stat(9);note(4,-1,request);noteFlipDelay(request);
-                shadowValid=false;latchRequest=request;transferred=true;
+                shadowValid=false;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                if(activateOnlyPendingSwap(request))ml->activeRequest=request;
+#endif
+                latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();armLatchTimer(true);
                 return true;
             }
@@ -2923,13 +2992,14 @@ public:
             }
             ml->reservedSlotMask=resMask;
             const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
-            if(prepCount>0u && nativeDpuBackendHasV2(ops) && ops->reserveScanout) {
-                ops->reserveScanout(ops->context,prepKeys,prepCount);
+            if(nativeDpuBackendHasV2(ops) && ops->reserveScanout) {
+                ops->reserveScanout(ops->context,prepCount?prepKeys:nullptr,prepCount);
             }
             if(!gpuWroteLayers(request,updatedSlots,updatedCount,&pendingE1)) {
                 transferred=true;
                 return true;
             }
+            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(directBoot) {
                 hasBackendLayout=false;
                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
@@ -2943,7 +3013,6 @@ public:
                 const uint32_t fc=ops->frameCounter(ops->context);
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
             }
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(flipLayers(descs,native_dpu::kMaxLayers,plan.background)) {
                 // Backend present() published armed keys; release preparing reservations now.
                 mlReleaseReservations();
@@ -2965,12 +3034,24 @@ public:
                 native_legacy_swap_stage(1);
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 stat(9);note(4,slots[0],request);noteFlipDelay(request);
-                shadowValid=false;latchRequest=request;transferred=true;
+                shadowValid=false;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                // Commit in-flight ownership into family current_swap at submit time (matching caihong
+                // PadDpuScanout.inc:3044) so macOS TAILQ_INSERT_HEAD cursor swaps can never slip ahead
+                // of latchRequest and strand it as an unretired st=1 zombie in the pending queue.
+                if(activateOnlyPendingSwap(request))ml->activeRequest=request;
+#endif
+                latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();armLatchTimer(true);
                 return true;
             }
         }
         mlReleaseReservations();
+        if(fenceFor==request) {
+            disarmFenceWatch();
+            if(fenceTimer)fenceTimer->cancelTimeout();
+            fenceFor=nullptr;fenceSince=0;fenceCaptured=false;fenceSlow=false;
+        }
         native_legacy_direct[7]=native_legacy_direct[7]+1;
         // Single linear/half-float layer on slot 0 can safely fall through to the existing GPU/CPU fallback path;
         // multi-layer (>1), YUV, or hard-rejected UBWC swaps must never fall back to linear 2-pipe kVig[2] or CPU copy.
@@ -2988,6 +3069,9 @@ public:
         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
         stat(1);
         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
+        if(ml && transferred && !latchRequest && !gpuRequest && !fenceFor && !stagedRequest && !snapshotPin.hasDeferredRetire()) {
+            transferred=false;
+        }
         if(transferred) {
             if(!ml && gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
                 tryStageNext();
@@ -2996,7 +3080,17 @@ public:
             stat(2);return;
         }
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
-        if(!request || !isValidated(request)){stat(4);return;}
+        if(!request){stat(4);return;}
+        if(!isValidated(request)) {
+            if(!ml){stat(4);return;}
+            if(!mlAdoptUnvalidatedSwap(request)) {
+                stat(4);
+                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+                transferred=true;
+                finishTransfer(request,true,mach_absolute_time());
+                return;
+            }
+        }
         if(presentNotDue(request))return;
         if(ml && kickOnceMultiLayer(request))return;
         // This bounded first-frame transfer preserves the original queue's
@@ -3251,6 +3345,13 @@ public:
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
     uint64_t pendingSwapAbsTime; // mach_absolute_time for relbufinfo_notify_dispatch
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    const OriginalLegacySwapRequest *familyCurrentSwap() const {
+        const OriginalLegacySwapRequest *cur=nullptr;
+        memcpy(&cur,reinterpret_cast<const unsigned char *>(this)+kLegacyCurrentSwap,sizeof(cur));
+        return cur;
+    }
+#endif
     bool retirementEnabled(bool force) const {
         if(force)return true;
         unsigned retire=0,cpuPresent=1;
@@ -3260,7 +3361,14 @@ public:
     }
     bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
         if(!retirementEnabled(force))return false;
-        if(!activateOnlyPendingSwap(request))return false;
+        if(ml && ml->activeRequest==request) {
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+            if(familyCurrentSwap()!=request){ml->activeRequest=nullptr;return false;}
+#endif
+            ml->activeRequest=nullptr;
+        } else if(!activateOnlyPendingSwap(request)) {
+            return false;
+        }
         scanReturnRetired(request);
         stat(11);note(6,-1,request);
         removeValidated(request);
@@ -3284,6 +3392,7 @@ public:
         pendingSwapTime=0;
         pendingSwapAbsTime=0;
         if(ml && validatedCount()>8u)mlPruneStaleValidated();
+        if(ml && mlValidatedCount()==0u)mlSyncValidatedState();
         native_legacy_retirement_observed(this);
         return true;
     }
@@ -3293,7 +3402,7 @@ public:
         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
         if(!retireSwap(request,force,confirmedTime)) {
             if(!retirementEnabled(force))return;
-            removeValidated(request);
+            if(!ml || !mlIsQueuedSwap(request))removeValidated(request);
             transferred=false;
             timedKickDeferred=false;
             const OriginalLegacySwapRequest *head=pendingSwapRequest();
@@ -3347,19 +3456,37 @@ public:
         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
         disarmFenceWatch();
         if(fenceTimer)fenceTimer->cancelTimeout();
-        if(latchTimer)latchTimer->cancelTimeout();
-        if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
-        vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+        const bool keepHardwareLatch=(ml && latchRequest!=nullptr);
+        if(!keepHardwareLatch) {
+            if(latchTimer)latchTimer->cancelTimeout();
+            if(latchRequest && phase1){Phase1Write update;obsInc(4);}
+            latchRequest=nullptr;pendingSlot=-1;pendingE1={};
+            vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+        } else {
+            // Keep pendingSlots pinned until hardware finishes latching the armed commit (<= 1 frame)
+            // so directSlot() can never evict/unmap a buffer the DPU is about to scan out.
+            ml->latchCanceled=true;
+            ml->activeRequest=nullptr;
+            mlReleaseReservations();
+            const IOInterruptState st=mlLock();
+            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i)ml->plans[i]={};
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->nextLayerState[l];
+            ml->valBackground=ml->nextBackground;
+            mlUnlock(st);
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->stagedSlots[l]=-1;
+            ml->allocatingSlotMask=0u;
+        }
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
         scanReturn.reset();
         snapshotPin.cancelPendingWork();
         fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         hasBackendLayout=false;
-        resetMultiLayerOnCancel();
+        if(!keepHardwareLatch)resetMultiLayerOnCancel();
         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
-        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
+        gpuRequest=nullptr;gpuRetired=false;
+        if(!keepHardwareLatch)transferred=false;
+        pendingSwapTime=0;timedKickDeferred=false;
         IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
     }
 #endif
@@ -3503,11 +3630,12 @@ public:
         PE_initialize_console(nullptr,kPEDisableScreen);
     }
 #endif
-    bool validateSwapMultiLayer(const OriginalLegacySwapRequest *request) {
+    bool mlBuildSwapPlan(const OriginalLegacySwapRequest *request,bool useCurrentState,
+                         ValidatedPlan &plan,unsigned &reason,OSObject *&firstSurface,bool recordRejects) {
         auto bytes=reinterpret_cast<const unsigned char *>(request);
         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
-        OSObject *firstSurface=nullptr;unsigned reason=1;bool accepted=false;
-        ValidatedPlan plan={};
+        firstSurface=nullptr;reason=1;bool accepted=false;
+        plan={};
         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
         if(enabled==1 && logicalPM && primary && bootMapping && request && ml) {
             reason=2;
@@ -3523,7 +3651,10 @@ public:
                 if(width && height && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
                     LayerCurState prevState[native_dpu::kMaxLayers]={};
                     uint32_t prevBg=0u;
-                    {
+                    if(useCurrentState) {
+                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l)prevState[l]=ml->curLayerState[l];
+                        prevBg=ml->curBackground;
+                    } else {
                         const IOInterruptState st=mlLock();
                         for(unsigned l=0;l<native_dpu::kMaxLayers;++l)prevState[l]=ml->valLayerState[l];
                         prevBg=ml->valBackground;
@@ -3581,15 +3712,17 @@ public:
                         const uint64_t stride=nativeSurfaceStride(surf),alloc=native_legacy_surface_allocation(surf);
                         if(!native_legacy_rect_in_bounds(srect,surfW,surfH) || !memory || !memory->metaCast("IOMemoryDescriptor")) {
                             reason=4;layersOk=false;
-                            native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory?memory->getLength():0);
+                            if(recordRejects)native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory?memory->getLength():0);
                             break;
                         }
                         if(native_dpu::isVideoFormat(format)) {
                             native_dpu::VideoInfo vid={};
                             if(!ml->yuvEnabled || !nativeReadSurfaceVideo(surf,format,geom,vid)) {
                                 reason=4;layersOk=false;
-                                countFormat(3);native_legacy_formats[4]=format;
-                                native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
+                                if(recordRejects) {
+                                    countFormat(3);native_legacy_formats[4]=format;
+                                    native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
+                                }
                                 break;
                             }
                             plan.layers[l].active=true;
@@ -3610,8 +3743,10 @@ public:
                                memory->getLength()>uint64_t(native_dpu::kMaxSlotPages)*4096ull ||
                                !native_legacy_surface_bounds_bpp(srect[0]+srect[2],srect[1]+srect[3],bpp,stride,alloc,memory->getLength())) {
                                 reason=4;layersOk=false;
-                                if(!fmtOk){countFormat(3);native_legacy_formats[4]=format;}
-                                native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
+                                if(recordRejects) {
+                                    if(!fmtOk){countFormat(3);native_legacy_formats[4]=format;}
+                                    native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
+                                }
                                 break;
                             }
                             plan.layers[l].active=true;
@@ -3624,14 +3759,20 @@ public:
                             plan.layers[l].video={};
                             plan.layers[l].scaled=geom.scaled();
                             plan.activeMask|=(1u<<l);
-                            if(l==0)countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+                            if(recordRejects && l==0)countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
                         }
                     }
                     if(layersOk) {
                         plan.blank=(plan.activeMask==0u);
                         if(plan.blank) {
-                            if(updated & 0x8000000fu){reason=5;accepted=true;}
-                            else reason=2;
+                            if(updated & 0x8000000fu) {
+                                // Only a black 0-layer blank signals panel-off (reason 5); non-black solid
+                                // background wakes must keep backlight on and clear native_legacy_panel_off.
+                                reason=((plan.background & 0x00ffffffu)==0u)?5u:0u;
+                                accepted=true;
+                            } else {
+                                reason=2;
+                            }
                         } else {
                             bool routeOk=true;
                             if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
@@ -3660,13 +3801,78 @@ public:
                 }
             }
         }
+        return accepted;
+    }
+    // Matches caihong padAdoptUnvalidatedSwap: adopt an unvalidated queue head (e.g. after cancel/eviction
+    // or an internal all-NULL family disable/empty swap) instead of stalling kickOnce() forever on stat(4).
+    bool mlAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *request) {
+        if(!ml || !request)return false;
+        ValidatedPlan plan={};
+        unsigned reason=0;
+        OSObject *firstSurface=nullptr;
+        if(!mlBuildSwapPlan(request,true,plan,reason,firstSurface,false)) {
+            auto bytes=reinterpret_cast<const unsigned char *>(request);
+            OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
+            if(surfaces[0] || surfaces[1] || surfaces[2] || surfaces[3])return false;
+            uint32_t updated=0,background=0;
+            memcpy(&updated,bytes+kRequestMasks,4);
+            memcpy(&background,bytes+kRequestMasks+8,4);
+            plan={};
+            plan.bgUpdated=(updated & 0x80000000u)!=0u;
+            plan.background=plan.bgUpdated?background:ml->curBackground;
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                const bool disableLayer=(((updated>>l)&1u)!=0u);
+                const LayerCurState &cur=ml->curLayerState[l];
+                plan.layers[l].updated=disableLayer;
+                plan.layers[l].active=disableLayer?false:cur.active;
+                if(plan.layers[l].active) {
+                    plan.layers[l].format=cur.format;
+                    plan.layers[l].transfer=cur.transfer;
+                    plan.layers[l].stride=cur.stride;
+                    plan.layers[l].geom=cur.geom;
+                    plan.layers[l].video=cur.video;
+                    plan.layers[l].scaled=cur.geom.scaled();
+                    plan.activeMask|=(1u<<l);
+                }
+            }
+            plan.blank=(plan.activeMask==0u);
+            if(!plan.blank) {
+                if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+                    if(backendActive && ops->canScanout) {
+                        native_dpu::LayerDesc dry[native_dpu::kMaxLayers]={};
+                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                            if(!plan.layers[l].active)continue;
+                            dry[l].active=true;
+                            dry[l].format=plan.layers[l].format;
+                            dry[l].transfer=plan.layers[l].transfer;
+                            dry[l].stride=plan.layers[l].stride;
+                            dry[l].iova=0x10000000u+l*0x01000000u;
+                            dry[l].geom=plan.layers[l].geom;
+                            dry[l].video=plan.layers[l].video;
+                            dry[l].mrEligible=!plan.layers[l].video.enabled() && !plan.layers[l].geom.scaled() &&
+                                              plan.layers[l].format!=native_dpu::kFmtRgba16f &&
+                                              plan.layers[l].transfer==0u;
+                        }
+                        if(!ops->canScanout(ops->context,dry,native_dpu::kMaxLayers))return false;
+                    }
+                }
+            }
+        }
+        mlStoreValidatedPlan(request,plan,true,true,true);
+        stat(0);note(1,-1,request);
+        return true;
+    }
+    bool validateSwapMultiLayer(const OriginalLegacySwapRequest *request) {
+        OSObject *firstSurface=nullptr;unsigned reason=1;
+        ValidatedPlan plan={};
+        const bool accepted=mlBuildSwapPlan(request,false,plan,reason,firstSurface,true);
         if(accepted) {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             handOffConsole();
 #endif
             if(reason==5 && (plan.background & 0x00ffffffu)==0u){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
-            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
-            mlStoreValidatedPlan(request,plan);stat(0);note(1,-1,request);
+            else if(reason==0){const bool wasOff=gPanelBlanked || (__atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasOff && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+            mlStoreValidatedPlan(request,plan,true,false,false);stat(0);note(1,-1,request);
             const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
         } else {
             removeValidated(request);
@@ -3736,7 +3942,7 @@ public:
             handOffConsole();
 #endif
             if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
-            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+            else if(reason==0){const bool wasOff=gPanelBlanked || (__atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasOff && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
         else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;

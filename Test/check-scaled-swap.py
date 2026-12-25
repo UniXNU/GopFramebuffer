@@ -235,6 +235,7 @@ struct Display {
     const OriginalLegacySwapRequest *pendingReq = nullptr;
     const OriginalLegacySwapRequest *nextUntaken = nullptr;
     const OriginalLegacySwapRequest *latchRequest = nullptr;
+    const OriginalLegacySwapRequest *fenceFor = nullptr;
     const OriginalLegacySwapRequest *stagedRequest = nullptr;
     const OriginalLegacySwapRequest *gpuRequest = nullptr;
     uint64_t gpuTraceRequest = 0, gpuLength = 0, latchStart = 0, obsValidatedUs = 0;
@@ -258,6 +259,8 @@ struct Display {
         for (auto *e : validated) if (e && e == r) return true;
         return false;
     }
+    bool mlAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *) { return false; }
+    bool mlIsQueuedSwap(const OriginalLegacySwapRequest *) const { return false; }
     void addValidated(const OriginalLegacySwapRequest *r) { validated[0] = r; }
     void removeValidated(const OriginalLegacySwapRequest *r) { if (validated[0] == r) validated[0] = nullptr; }
     unsigned validatedCount() const { return validated[0] ? 1u : 0u; }
