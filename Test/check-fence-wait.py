@@ -90,7 +90,7 @@ struct Timer {
 };
 
 struct Display {
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint32_t pages; uint64_t used, physical, midPhysical, lastPhysical, anchorPhysical; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
     const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};

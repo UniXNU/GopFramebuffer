@@ -41,9 +41,46 @@ void testFetchLayout()
     b[1].format = kFmtL10r;
     b[0].ubwc = {true, 0x1000, 12288, 256, 0x2000000};
     assert(!fla.matches(FetchLayout::fromLayers(b, 2)));
+    // UBWC same-layout fast-flip match vs pixelOffset / totalBytes / pitch mismatch (rotation/resize re-layout).
+    LayerDesc u0[2] = {b[0], b[1]};
+    LayerDesc u1[2] = {b[0], b[1]};
+    u1[0].iova = 0x20000000U; // address ping-pong alone matches
+    assert(FetchLayout::fromLayers(u0, 2).matches(FetchLayout::fromLayers(u1, 2)));
+    u1[0].ubwc.pixelOffset = 0x2000; // different metadata plane offset MUST break fast-flip match!
+    assert(!FetchLayout::fromLayers(u0, 2).matches(FetchLayout::fromLayers(u1, 2)));
+    u1[0].ubwc.pixelOffset = 0x1000;
+    u1[0].ubwc.totalBytes = 0x2100000; // different total UBWC allocation size MUST break fast-flip match!
+    assert(!FetchLayout::fromLayers(u0, 2).matches(FetchLayout::fromLayers(u1, 2)));
+    u1[0].ubwc.totalBytes = 0x2000000;
+    u1[0].ubwc.flagPitch = 320;
+    assert(!FetchLayout::fromLayers(u0, 2).matches(FetchLayout::fromLayers(u1, 2)));
     b[0].ubwc = {};
     assert(!fla.matches(FetchLayout::fromLayers(b, 2, 0xff112233U)));
     assert(FetchLayout::fromLayers(a, 2, 0xff112233U).matches(FetchLayout::fromLayers(b, 2, 0xff112233U)));
+
+    // YUV plane offsets (yBase / uvBase) must also match for fast-flip reuse.
+    LayerDesc v0[1]{};
+    v0[0].active = true;
+    v0[0].format = kFmtNv12Video;
+    v0[0].stride = 1920;
+    v0[0].iova = 0x10000000U;
+    v0[0].geom = {0, 0, 1920, 1080, 0, 0, 1920, 1080};
+    v0[0].video = {0, 2073600, 1920, 1920, 3110400, 709, false, false, 0};
+    LayerDesc v1[1] = {v0[0]};
+    v1[0].iova = 0x14000000U;
+    assert(FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
+    v1[0].video.uvBase = 2077696;
+    assert(!FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
+    v1[0].video.uvBase = 2073600;
+    v1[0].video.yBase = 4096;
+    assert(!FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
+
+    // Layer-count transitions (3 -> 2 -> 3 layers during rotation keyboard hide/show) MUST break fast-flip match.
+    LayerDesc rot3[3] = {a[0], a[1], a[1]};
+    rot3[2].geom = {0, 0, 1206, 120, 0, 0, 1206, 120};
+    LayerDesc rot2[3] = {rot3[0], {}, rot3[2]};
+    assert(!FetchLayout::fromLayers(rot3, 3).matches(FetchLayout::fromLayers(rot2, 3)));
+    assert(!FetchLayout::fromLayers(rot2, 3).matches(FetchLayout::fromLayers(rot3, 3)));
 }
 
 void testVideoValidation()

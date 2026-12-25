@@ -724,6 +724,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         MultiLayerLayerPlan layers[native_dpu::kMaxLayers];
         uint32_t activeMask;
         uint32_t background;
+        bool bgUpdated;
         bool blank;
         bool valid;
     };
@@ -762,7 +763,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool pendingHasCounter;
         uint32_t pendingStartCounter;
         uint32_t pendingActiveCount;
-        bool pendingIsCursorOnly;
         ValidatedPlan plans[kPlanSlots];
         IOSimpleLock *planLock;
     };
@@ -950,7 +950,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         ml->allocatingSlotMask=0u;
         ml->pendingHasCounter=false;
         ml->pendingActiveCount=0u;
-        ml->pendingIsCursorOnly=false;
     }
     bool isSlotPinned(int k) const {
         if(k==shownSlot || k==pendingSlot || k==stagedSlot || snapshotPin.isPinnedSlot(k))return true;
@@ -1448,10 +1447,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!backendActive || !layers || count>native_dpu::kMaxLayers)return false;
         const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
         if(!ops || (!ops->present && !(nativeDpuBackendHasV2(ops) && ops->presentWithBackground)))return false;
-        shownStride=(count>0 && layers[0].active)?layers[0].stride:0u;
+        bool anyActive=false;
+        for(uint32_t i=0;i<count;++i)if(layers[i].active){anyActive=true;break;}
         const auto fl=native_dpu::FetchLayout::fromLayers(layers,count,background);
-        const bool fastFlip=hasBackendLayout && fl.matches(lastBackendLayout);
-        if(!fastFlip && ops->canScanout && count>0 && !ops->canScanout(ops->context,layers,count)) {
+        const bool fastFlip=anyActive && hasBackendLayout && fl.matches(lastBackendLayout);
+        if(!fastFlip && ops->canScanout && anyActive && !ops->canScanout(ops->context,layers,count)) {
             hasBackendLayout=false;
             return false;
         }
@@ -1462,8 +1462,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             hasBackendLayout=false;
             return false;
         }
+        shownStride=(count>0 && layers[0].active)?layers[0].stride:0u;
         lastBackendLayout=fl;
-        hasBackendLayout=true;
+        hasBackendLayout=anyActive;
         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
         return true;
     }
@@ -1496,15 +1497,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                            !native_dpu_ubwc_companion_matches(pool[k].anchorPhysical,
                                                               pool[k].compMemory,
                                                               pool[k].ubwc.active));
+                    if(!stale && pool[k].ubwc.active && &native_dpu_query_ubwc_surface) {
+                        uint32_t qTotal=0,qOff=0,qPitch=0,qFlag=0;
+                        if(!native_dpu_query_ubwc_surface(pool[k].anchorPhysical,&qTotal,&qOff,&qPitch,&qFlag) ||
+                           ((qTotal || qOff || qPitch || qFlag) &&
+                            (qTotal!=pool[k].ubwc.totalBytes || qOff!=pool[k].ubwc.pixelOffset ||
+                             qPitch!=pool[k].ubwc.pixelPitch || qFlag!=pool[k].ubwc.flagPitch))) {
+                            stale=true;
+                        }
+                    }
                     if(!stale && pool[k].ubwc.active && !validUbwcCoverage(pool[k].ubwc,covW,covH))stale=true;
                 }
                 if(!stale){pool[k].used=directClock;return int(k);}
                 // Matches caihong build_pad_display.py:267: mark stale slot LRU=0; if pinned, leave it live
                 // until VBlank latch completes and allocate a fresh slot for the new layout.
                 pool[k].used=0;
-                if(!isSlotPinned(int(k))) {
+                if(pick<0 && !isSlotPinned(int(k))) {
                     pick=int(k);
-                    break;
                 }
             }
         }
@@ -1817,7 +1826,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const bool useE1Query=!useBackendFence && (&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);
         if(useBackendFence) {
             native_dpu::SurfaceKey key={slot->physical,slot->midPhysical,slot->lastPhysical,slot->iova,
-                slot->memory?uint32_t((slot->memory->getLength()+4095)/4096):0u,slot->used};
+                slot->pages?slot->pages:(slot->memory?uint32_t((slot->memory->getLength()+4095)/4096):0u),
+                slot->used,slot->anchorPhysical};
             uint32_t bStatus=0;
             known=dpuOps->querySurfaceFences(dpuOps->context,&key,1u,&submitted,&retired,&bStatus);
             detail[0]=retired;detail[1]=submitted;detail[2]=bStatus;
@@ -2113,24 +2123,32 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!latchRequest)return;
         const uint64_t latchNow=mach_absolute_time();
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
-        const uint32_t flush=mdp[kCtlFlush/4];
-        bool pending=(flush&0x3)!=0;
+        const bool late=ns>=50000000ull;
+        const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;
         const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
-        if(backendActive && ops && ops->pollLatched) {
-            uint64_t backendConfirm=0;
-            pending=!ops->pollLatched(ops->context,&backendConfirm);
-        }
-        if(!pending && ml && ml->pendingHasCounter && nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+        bool counterPending=false;
+        if(ml && ml->pendingHasCounter && nativeDpuBackendHasV2(ops) && ops->frameCounter) {
             const uint32_t fcNow=ops->frameCounter(ops->context);
             if(fcNow && fcNow==ml->pendingStartCounter) {
-                pending=true;
+                counterPending=true;
             } else if(fcNow) {
                 ml->lastFrameCounter=fcNow;
                 ml->haveFrameCounter=true;
             }
         }
+        // Check frameCounter BEFORE calling ops->pollLatched() so pollLatched() never runs a
+        // second time after returning true (which would zero armedKeys into shownKeys and fire
+        // scanoutReleased() prematurely while the frame is still being scanned out).
+        bool pending=counterPending;
+        if(!counterPending || late) {
+            if(backendActive && ops && ops->pollLatched) {
+                uint64_t backendConfirm=0;
+                pending=!ops->pollLatched(ops->context,&backendConfirm) || counterPending;
+            } else if(!counterPending) {
+                pending=(flush&0x3)!=0;
+            }
+        }
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
-        const bool late=ns>=50000000ull;
         if(pending && !late){armLatchTimer(false);return;}
         if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
             ++latchCoarseOvershoots;
@@ -2250,7 +2268,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             ml->reservedSlotMask=0u;
             ml->pendingHasCounter=false;
             ml->pendingActiveCount=0u;
-            ml->pendingIsCursorOnly=false;
             shownSlot=ml->shownSlots[0];
             pendingSlot=-1;
         } else {
@@ -2307,6 +2324,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
         flip(bootIova,bootStride);
+        hasBackendLayout=false;
         directBoot=true;
         shownSlot=-1;
         if(ml) {
@@ -2315,10 +2333,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 ml->pendingSlots[l]=-1;
                 ml->stagedSlots[l]=-1;
                 ml->curLayerState[l]={};
+                ml->nextLayerState[l]={};
             }
             ml->curBackground=0u;
+            ml->nextBackground=0u;
             ml->reservedSlotMask=0u;
             ml->pendingHasCounter=false;
+            ml->pendingActiveCount=0u;
         }
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
@@ -2710,9 +2731,11 @@ public:
     // or retired); returns false ONLY when a single BGRA/RGhA layer failed direct mapping and may safely use CPU/GPU fallback.
     bool kickOnceMultiLayer(const OriginalLegacySwapRequest *request) {
         if(!ml || !request)return false;
+        if(latchRequest){stat(5);return true;}
         ValidatedPlan plan={};
         if(!mlCopyValidatedPlan(request,&plan)){removeValidated(request);return true;}
-        // Resolve non-updated layers against currently latched layer state (handles cancelled speculative predecessors).
+        // Resolve non-updated layers and background against currently latched state (handles cancelled speculative predecessors).
+        if(!plan.bgUpdated)plan.background=ml->curBackground;
         plan.activeMask=0u;
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
             if(!plan.layers[l].updated) {
@@ -2741,17 +2764,39 @@ public:
                 }
                 if(snapshotPin.deferFallbackKickIfActive())return true;
                 if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
-                directToBoot();
-                if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
-                    if(backendActive && ops->blank)(void)ops->blank(ops->context,true);
-                }
-                hasBackendLayout=false;
-                noteScanTaken(request,&scanBlank);
                 if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                     bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
                     native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return true;
                 }
                 __asm__ volatile("dsb sy" ::: "memory");
+                const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+                if(backendActive && ops && ops->blank) {
+                    const bool wasLive=!directBoot;
+                    latchCoarseWake=false;
+                    if(latchTimer)latchTimer->cancelTimeout();
+                    vsyncPllAnchor=0;
+                    if(phase1)lastConfirmedLatchUs=0;
+                    (void)ops->blank(ops->context,true);
+                    directBoot=true;
+                    shownSlot=-1;
+                    for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                        ml->shownSlots[l]=-1;
+                        ml->pendingSlots[l]=-1;
+                        ml->stagedSlots[l]=-1;
+                        ml->curLayerState[l]={};
+                        ml->nextLayerState[l]={};
+                    }
+                    ml->curBackground=0u;
+                    ml->nextBackground=0u;
+                    ml->reservedSlotMask=0u;
+                    ml->pendingHasCounter=false;
+                    ml->pendingActiveCount=0u;
+                    if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
+                } else {
+                    directToBoot();
+                }
+                hasBackendLayout=false;
+                noteScanTaken(request,&scanBlank);
                 shadowValid=false;
                 transferred=true;
                 native_legacy_frame_observed(1,0,0,0,0,0);
@@ -2762,13 +2807,24 @@ public:
                 return true;
             }
             if(!gpuBypass && !native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
+            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+            if(directBoot) {
+                hasBackendLayout=false;
+                if(ops && ops->blank)(void)ops->blank(ops->context,false);
+            }
+            ml->pendingHasCounter=false;
+            ml->pendingStartCounter=0u;
+            if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+                const uint32_t fc=ops->frameCounter(ops->context);
+                if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
+            }
             native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};
             if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             if(flipLayers(empty,0u,plan.background)) {
                 directBoot=false;
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->nextLayerState[l]={};}
                 ml->nextBackground=plan.background;
-                ml->pendingActiveCount=0u;ml->pendingIsCursorOnly=false;
+                ml->pendingActiveCount=0u;
                 pendingSlot=-1;
                 noteScanTaken(request,&scanBlank);
                 native_legacy_swap_stage(1);
@@ -2779,10 +2835,10 @@ public:
                 return true;
             }
             transferred=true;finishTransfer(request,true,mach_absolute_time());
+            if(mlValidatedCount()==0u)mlSyncValidatedState();
             return true;
         }
         if(!gpuBypass && !native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
-        if(latchRequest){stat(5);return true;}
         int slots[native_dpu::kMaxLayers]={-1,-1,-1,-1};
         int updatedSlots[native_dpu::kMaxLayers]={-1,-1,-1,-1};
         unsigned updatedCount=0u,activeCount=0u;
@@ -2796,6 +2852,7 @@ public:
                 const int prev=ml->shownSlots[l];
                 if(prev<0 || unsigned(prev)>=MultiLayerState::kMaxSlots || !ml->curLayerState[l].active) {
                     plan.layers[l].active=false;
+                    plan.activeMask&=~(1u<<l);
                     continue;
                 }
                 const DirectSlot &ds=ml->slots[prev];
@@ -2873,16 +2930,16 @@ public:
                 transferred=true;
                 return true;
             }
-            const bool cursorOnly=!plan.layers[0].updated && !descs[2].active && !descs[3].active &&
-                                  !ml->curLayerState[2].active && !ml->curLayerState[3].active &&
-                                  !descs[0].video.enabled() && !descs[1].video.enabled() &&
-                                  descs[0].active && slots[0]>=0 && slots[0]==ml->shownSlots[0] &&
-                                  (descs[1].active ? (ml->shownSlots[1]>=0 && slots[1]==ml->shownSlots[1])
-                                                   : ml->shownSlots[1]<0);
-            if(directBoot && ops && ops->blank)(void)ops->blank(ops->context,false);
+            if(directBoot) {
+                hasBackendLayout=false;
+                if(ops && ops->blank)(void)ops->blank(ops->context,false);
+            }
+            // Every DPU commit (including single-plane cursor/overlay or background-only updates)
+            // must wait for hardware CTL_FLUSH latch before retiring so the next swap cannot
+            // overwrite SSPP/LM/CTL shadow registers or pendingFlushMask mid-frame.
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
-            if(!cursorOnly && nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+            if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
                 const uint32_t fc=ops->frameCounter(ops->context);
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
             }
@@ -2891,22 +2948,6 @@ public:
                 // Backend present() published armed keys; release preparing reservations now.
                 mlReleaseReservations();
                 directBoot=false;
-                if(cursorOnly) {
-                    if(descs[1].active) {
-                        ml->curLayerState[1]={true,descs[1].format,descs[1].transfer,descs[1].stride,
-                                              descs[1].geom,descs[1].video,descs[1].ubwc};
-                    } else {
-                        ml->curLayerState[1]={};
-                    }
-                    ml->curBackground=plan.background;
-                    native_legacy_swap_stage(1);
-                    native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
-                    stat(9);note(4,slots[0],request);noteFlipDelay(request);
-                    shadowValid=false;transferred=true;
-                    native_legacy_transfer_observed(kIOReturnSuccess,request,0);
-                    finishTransfer(request,true,mach_absolute_time());
-                    return true;
-                }
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                     ml->pendingSlots[l]=slots[l];
                     if(descs[l].active) {
@@ -2918,7 +2959,6 @@ public:
                 }
                 ml->nextBackground=plan.background;
                 ml->pendingActiveCount=activeCount;
-                ml->pendingIsCursorOnly=false;
                 pendingSlot=slots[0];
                 const void *scanPage=(slots[0]>=0 && ml->slots[slots[0]].memory)?static_cast<const void *>(ml->slots[slots[0]].memory):static_cast<const void *>(&scanBlank);
                 noteScanTaken(request,scanPage);
@@ -2941,6 +2981,7 @@ public:
         native_legacy_transfer_observed(hardUbwcReject?kIOReturnBadArgument:kIOReturnNoMemory,request,0);
         transferred=true;
         finishTransfer(request,true,mach_absolute_time());
+        if(mlValidatedCount()==0u)mlSyncValidatedState();
         return true;
     }
     void kickOnce() {
@@ -2979,13 +3020,13 @@ public:
             }
             if(snapshotPin.deferFallbackKickIfActive())return;
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
-            directToBoot();
-            noteScanTaken(request,&scanBlank);
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
+            directToBoot();
+            noteScanTaken(request,&scanBlank);
             shadowValid=false;
             transferred=true;
             native_legacy_frame_observed(1,0,0,0,0,0);
@@ -3051,7 +3092,7 @@ public:
             }
             obsSet(6,format);obsSet(7,planes);
         }
-        if(nativeFull && directOn && !half && !gpuBypass && !latchRequest) {
+        if(!ml && nativeFull && directOn && !half && !gpuBypass && !latchRequest) {
             const int slot=directSlot(surface,memory);
             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
             if(slot>=0) {
@@ -3084,7 +3125,7 @@ public:
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
-        if(!nativeFull && directOn && fenceTimer && !latchRequest) {
+        if((ml || !nativeFull) && directOn && fenceTimer && !latchRequest) {
             if(!gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
         }
         if(snapshotPin.deferFallbackKickIfActive())return;
@@ -3488,7 +3529,8 @@ public:
                         prevBg=ml->valBackground;
                         mlUnlock(st);
                     }
-                    plan.background=(updated & 0x80000000u)?background:prevBg;
+                    plan.bgUpdated=(updated & 0x80000000u)!=0u;
+                    plan.background=plan.bgUpdated?background:prevBg;
                     bool layersOk=true;
                     for(unsigned l=0;l<native_dpu::kMaxLayers && layersOk;++l) {
                         const bool upd=((updated>>l)&1u)!=0u;

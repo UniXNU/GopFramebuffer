@@ -547,6 +547,32 @@ int main() {
         d.pendingReq = nullptr;
     }
 
+    /* === 6. Multi-layer single-layer fallback (ml != nullptr, kickOnceMultiLayer returns false):
+              MUST skip 1-layer directSlot/directSlots[0..3] path and still wait on gpuWrote! === */
+    {
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> buf(size_t(st * dispH), 0x22);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, dispW, dispH, st, buf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto req = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+        int fakeMl = 1;
+        d.ml = &fakeMl;
+        d.directBoot = false;
+        d.addValidated(&req);
+        d.pendingReq = &req;
+        gC = {};
+        gC.gpuReady = false;
+        d.kickOnce();
+        assert(gC.directSlotCalls == 0 && gC.gpuWroteCalls == 1 && d.transferred && gC.directToBootCalls == 0);
+        gC.gpuReady = true;
+        d.transferred = false;
+        d.kickOnce();
+        assert(gC.directSlotCalls == 0 && gC.gpuWroteCalls == 2 && gC.directToBootCalls == 1 && gC.finishCalls == 1);
+        d.ml = nullptr;
+        d.pendingReq = nullptr;
+    }
+
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
     return 0;
 }
