@@ -715,12 +715,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint32_t stride;
         native_dpu::Geometry geom;
         native_dpu::VideoInfo video;
+        native_dpu::UbwcInfo ubwc;
     };
     struct ValidatedPlan {
         const OriginalLegacySwapRequest *request;
         uint64_t validatedAtUs;
         uint64_t validatedAtMach;
         uint64_t traceReqId;
+        uint64_t seq;
         MultiLayerLayerPlan layers[native_dpu::kMaxLayers];
         uint32_t activeMask;
         uint32_t background;
@@ -764,6 +766,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint32_t pendingStartCounter;
         uint32_t pendingActiveCount;
         ValidatedPlan plans[kPlanSlots];
+        uint64_t nextPlanSeq;
         IOSimpleLock *planLock;
     };
     MultiLayerState *ml;       // no initializer: zero-allocated by IOKit
@@ -840,6 +843,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mlUnlock(st);
         return id;
     }
+    void mlApplyPlanToValStateLocked(const ValidatedPlan &plan,bool updatedOnly) {
+        if(!updatedOnly || plan.bgUpdated)ml->valBackground=plan.background;
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+            const MultiLayerLayerPlan &lp=plan.layers[l];
+            if(updatedOnly && !lp.updated)continue;
+            if(lp.active) {
+                ml->valLayerState[l]={true,lp.format,lp.transfer,
+                    lp.ubwc.active?lp.ubwc.pixelPitch:lp.stride,lp.geom,lp.video,lp.ubwc};
+            } else {
+                ml->valLayerState[l]={};
+            }
+        }
+    }
     void mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan) {
         if(!ml || !request)return;
         const uint64_t us=nowUs(),mt=mach_absolute_time();
@@ -866,21 +882,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stored.validatedAtUs=us;
         stored.validatedAtMach=mt;
         stored.traceReqId=0;
+        stored.seq=++ml->nextPlanSeq;
         stored.valid=true;
         ml->plans[slot]=stored;
-        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-            ml->valLayerState[l].active=plan.layers[l].active;
-            if(plan.layers[l].active) {
-                ml->valLayerState[l].format=plan.layers[l].format;
-                ml->valLayerState[l].transfer=plan.layers[l].transfer;
-                ml->valLayerState[l].stride=plan.layers[l].stride;
-                ml->valLayerState[l].geom=plan.layers[l].geom;
-                ml->valLayerState[l].video=plan.layers[l].video;
-            } else {
-                ml->valLayerState[l]={};
-            }
-        }
-        ml->valBackground=plan.background;
+        mlApplyPlanToValStateLocked(stored,false);
         mlUnlock(st);
     }
     bool mlCopyValidatedPlan(const OriginalLegacySwapRequest *request,ValidatedPlan *out) const {
@@ -902,6 +907,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const IOInterruptState st=mlLock();
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->curLayerState[l];
         ml->valBackground=ml->curBackground;
+        // Replay any remaining queued plans in validation order so failed swaps never leave stale
+        // unlatched layer/UBWC state in valLayerState while later queued swaps remain valid.
+        uint64_t lastSeq=0u;
+        for(unsigned step=0;step<MultiLayerState::kPlanSlots;++step) {
+            int best=-1;
+            uint64_t bestSeq=UINT64_MAX;
+            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
+                if(ml->plans[i].valid && ml->plans[i].seq>lastSeq && ml->plans[i].seq<bestSeq) {
+                    bestSeq=ml->plans[i].seq;
+                    best=int(i);
+                }
+            }
+            if(best<0)break;
+            mlApplyPlanToValStateLocked(ml->plans[best],true);
+            lastSeq=bestSeq;
+        }
         mlUnlock(st);
     }
     bool mlIsQueuedSwap(const OriginalLegacySwapRequest *r) const {
@@ -2746,6 +2767,7 @@ public:
                 plan.layers[l].stride=cur.stride;
                 plan.layers[l].geom=cur.geom;
                 plan.layers[l].video=cur.video;
+                plan.layers[l].ubwc=cur.ubwc;
                 plan.layers[l].scaled=cur.active && cur.geom.scaled();
                 plan.layers[l].surface=nullptr;
             }
@@ -2835,7 +2857,7 @@ public:
                 return true;
             }
             transferred=true;finishTransfer(request,true,mach_absolute_time());
-            if(mlValidatedCount()==0u)mlSyncValidatedState();
+            mlSyncValidatedState();
             return true;
         }
         if(!gpuBypass && !native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
@@ -2981,7 +3003,7 @@ public:
         native_legacy_transfer_observed(hardUbwcReject?kIOReturnBadArgument:kIOReturnNoMemory,request,0);
         transferred=true;
         finishTransfer(request,true,mach_absolute_time());
-        if(mlValidatedCount()==0u)mlSyncValidatedState();
+        mlSyncValidatedState();
         return true;
     }
     void kickOnce() {
@@ -3521,6 +3543,7 @@ public:
                 reason=3;
                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
                 if(width && height && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                    const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
                     LayerCurState prevState[native_dpu::kMaxLayers]={};
                     uint32_t prevBg=0u;
                     {
@@ -3547,6 +3570,7 @@ public:
                             plan.layers[l].stride=prevState[l].stride;
                             plan.layers[l].geom=prevState[l].geom;
                             plan.layers[l].video=prevState[l].video;
+                            plan.layers[l].ubwc=prevState[l].ubwc;
                             plan.layers[l].scaled=prevState[l].active && prevState[l].geom.scaled();
                             if(plan.layers[l].active)plan.activeMask|=(1u<<l);
                             continue;
@@ -3560,11 +3584,16 @@ public:
                         }
                         if(!firstSurface)firstSurface=surf;
                         if(!surf->metaCast("IOSurface")){reason=2;layersOk=false;break;}
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-                        // Reject rotated/flipped layers (IOMobileFramebufferLegacy request + 0x268 + l*4);
-                        // IOMFBDisableFlip is advertised true so WindowServer composites transformed layers.
-                        if(word(0x268u+l*4u)!=0u){reason=3;layersOk=false;break;}
-#endif
+                        // Disassembly-proven IOMFBSwapIORequest per-layer fields (identical offsets on iOS 27 & macOS 26):
+                        // +0x268+l*4: rotation[l] (0=normal, 1..7=rot/flip); DPU9 has no rotator and advertises IOMFBDisableFlip.
+                        // +0x214+l*4: uiEdgeMode[l] (0=unset, 1=kern_SwapSetLayer default, >1=non-default UI edge blend mode).
+                        // +0x258+l*4: uiSoftEdgeCoverage[l] (float; 0.0f/-0.0f default, non-zero=soft-edge blend unsupported by DPU9).
+                        // +0x22d+l*9+8: EDRCompensation[l].enable (bit 0=per-layer EDR gamma compensation unsupported on SDR DPU9).
+                        // Note: +0x229+l is SwapSetLayer flags&0x200, unconditionally set by QuartzCore on layers 0 & 2 (do NOT reject).
+                        if(word(0x268u+l*4u)!=0u || word(0x214u+l*4u)>1u ||
+                           (word(0x258u+l*4u)&0x7fffffffu)!=0u || (bytes[0x22du+l*9u+8u]&1u)!=0u) {
+                            reason=3;layersOk=false;break;
+                        }
                         uint32_t srect[4]={},drect[4]={};
                         memcpy(srect,bytes+kRequestRect0+l*16u,sizeof(srect));
                         memcpy(drect,bytes+kRequestRect1+l*16u,sizeof(drect));
@@ -3600,6 +3629,7 @@ public:
                             plan.layers[l].stride=vid.yPitch;
                             plan.layers[l].geom=geom;
                             plan.layers[l].video=vid;
+                            plan.layers[l].ubwc={};
                             plan.layers[l].scaled=geom.scaled();
                             plan.activeMask|=(1u<<l);
                         } else {
@@ -3614,6 +3644,40 @@ public:
                                 native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
                                 break;
                             }
+                            // Match directSlot()/kickOnceMultiLayer() UBWC resolution without allocating slots or touching HW:
+                            // query registered UBWC metadata so dry[l].ubwc/stride/mrEligible and hard-reject checks match 1:1.
+                            native_dpu::UbwcInfo ubwc={};
+                            if(backendActive && &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
+                               &native_dpu_retain_ubwc_companion && &native_dpu_query_ubwc_surface) {
+                                if(memory->prepare()!=kIOReturnSuccess) {
+                                    reason=4;layersOk=false;
+                                    native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
+                                    break;
+                                }
+                                IOByteCount seg0Len=0;
+                                const addr64_t anchorPa=memory->getPhysicalSegment(0,&seg0Len,kIOMemoryMapperNone);
+                                memory->complete();
+                                if(anchorPa && !(anchorPa&0xfff)) {
+                                    uint32_t uTotal=0,uOff=0,uPitch=0,uFlag=0;
+                                    if(native_dpu_query_ubwc_surface(anchorPa,&uTotal,&uOff,&uPitch,&uFlag)) {
+                                        const native_dpu::UbwcInfo cand={true,uOff,uPitch,uFlag,uTotal};
+                                        const uint32_t maxPages=directPagesCap?directPagesCap:native_dpu::kMaxSlotPages;
+                                        const bool isCompanion=(&native_dpu_ubwc_companion_matches)
+                                            ? !native_dpu_ubwc_companion_matches(anchorPa,nullptr,true)
+                                            : (ops && ((ops->capabilities & native_dpu::kCapUbwcCompanion)!=0u));
+                                        const bool pitchOk=isCompanion?(stride<=cand.pixelPitch):(stride==cand.pixelPitch);
+                                        const bool lenOk=isCompanion || memory->getLength()>=cand.totalBytes;
+                                        if(!validUbwcCoverage(cand,geom.sx+geom.sw,geom.sy+geom.sh) ||
+                                           cand.totalBytes>uint64_t(maxPages)*4096ull ||
+                                           !pitchOk || !lenOk) {
+                                            reason=4;layersOk=false;
+                                            native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
+                                            break;
+                                        }
+                                        ubwc=cand;
+                                    }
+                                }
+                            }
                             plan.layers[l].active=true;
                             plan.layers[l].surface=surf;
                             plan.layers[l].format=format;
@@ -3622,6 +3686,7 @@ public:
                             plan.layers[l].stride=uint32_t(stride);
                             plan.layers[l].geom=geom;
                             plan.layers[l].video={};
+                            plan.layers[l].ubwc=ubwc;
                             plan.layers[l].scaled=geom.scaled();
                             plan.activeMask|=(1u<<l);
                             if(l==0)countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
@@ -3634,24 +3699,24 @@ public:
                             else reason=2;
                         } else {
                             bool routeOk=true;
-                            if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
-                                if(backendActive && ops->canScanout) {
-                                    native_dpu::LayerDesc dry[native_dpu::kMaxLayers]={};
-                                    for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-                                        if(!plan.layers[l].active)continue;
-                                        dry[l].active=true;
-                                        dry[l].format=plan.layers[l].format;
-                                        dry[l].transfer=plan.layers[l].transfer;
-                                        dry[l].stride=plan.layers[l].stride;
-                                        dry[l].iova=0x10000000u+l*0x01000000u;
-                                        dry[l].geom=plan.layers[l].geom;
-                                        dry[l].video=plan.layers[l].video;
-                                        dry[l].mrEligible=!plan.layers[l].video.enabled() && !plan.layers[l].geom.scaled() &&
-                                                          plan.layers[l].format!=native_dpu::kFmtRgba16f &&
-                                                          plan.layers[l].transfer==0u;
-                                    }
-                                    routeOk=ops->canScanout(ops->context,dry,native_dpu::kMaxLayers);
+                            if(backendActive && ops && ops->canScanout) {
+                                native_dpu::LayerDesc dry[native_dpu::kMaxLayers]={};
+                                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                                    if(!plan.layers[l].active)continue;
+                                    dry[l].active=true;
+                                    dry[l].format=plan.layers[l].format;
+                                    dry[l].transfer=plan.layers[l].transfer;
+                                    dry[l].ubwc=plan.layers[l].ubwc;
+                                    dry[l].stride=dry[l].ubwc.active?dry[l].ubwc.pixelPitch:plan.layers[l].stride;
+                                    dry[l].iova=0x10000000u+l*0x01000000u;
+                                    dry[l].geom=plan.layers[l].geom;
+                                    dry[l].video=plan.layers[l].video;
+                                    dry[l].mrEligible=!plan.layers[l].video.enabled() && !dry[l].ubwc.active &&
+                                                      !plan.layers[l].geom.scaled() &&
+                                                      plan.layers[l].format!=native_dpu::kFmtRgba16f &&
+                                                      plan.layers[l].transfer==0u;
                                 }
+                                routeOk=ops->canScanout(ops->context,dry,native_dpu::kMaxLayers);
                             }
                             if(routeOk){reason=0;accepted=true;}
                             else reason=3;
@@ -3696,10 +3761,12 @@ public:
                 memcpy(srcRect,bytes+kRequestRect0,sizeof(srcRect));
                 memcpy(dstRect,bytes+kRequestRect1,sizeof(dstRect));
                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                const bool layer0Ok=word(0x268u)==0u && word(0x214u)<=1u &&
+                                    (word(0x258u)&0x7fffffffu)==0u && (bytes[0x22du+8u]&1u)==0u;
                 if(width && height &&
                    native_legacy_rect_in_bounds(srcRect,16384,16384) &&
                    native_legacy_rect_in_bounds(dstRect,width,height) &&
-                   options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                   options && layer0Ok && word(kRequestDims)==width && word(kRequestDims+4)==height) {
                     reason=4;
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
                     const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
