@@ -344,7 +344,10 @@ extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t nits_q16) __attribute__(
 extern "C" {volatile uint32_t native_legacy_panel_off=0;}
 static bool gPanelBlanked=false;
 extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
-extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+extern "C" void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -1113,8 +1116,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const unsigned count=mlSlotCount();
         if(entry<0 || entry>=int(count))return nullptr;
         const DirectSlot *pool=mlSlotPoolConst();
-        if(!ml && !directBoot && mdp && pool[entry].iova && mdp[(kVig[0]+0x14)/4]==pool[entry].iova)
-            return "VIG0 active IOVA scans the page";
+        if(!ml && !directBoot && mdp && pool[entry].iova) {
+            const bool entered=!&sheng_display_standby_mmio_enter || sheng_display_standby_mmio_enter();
+            if(entered) {
+                const uint32_t vigAddr=mdp[(kVig[0]+0x14)/4];
+                if(&sheng_display_standby_mmio_exit)sheng_display_standby_mmio_exit();
+                if(vigAddr==pool[entry].iova)return "VIG0 active IOVA scans the page";
+            }
+        }
         if(entry==shownSlot)return "shownSlot scans the page";
         if(entry==pendingSlot)return "pendingSlot armed for latch";
         if(entry==stagedSlot)return "stagedSlot pre-staged for flip";
@@ -1472,6 +1481,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         args.bootMap->release();
     }
     void flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr) {
+        const bool mmioHeld=&sheng_display_standby_mmio_enter != nullptr;
+        if(mmioHeld && !sheng_display_standby_mmio_enter())return;
+        if(!mmioHeld && &sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())return;
         const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};
         const uint32_t effStride=ubwc.active?ubwc.pixelPitch:stride;
         shownStride=effStride;
@@ -1496,6 +1508,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                             : ops->present(ops->context,&layer,1u,fastFlip,nullptr))) {
                         lastBackendLayout=fl;
                         hasBackendLayout=true;
+                        if(mmioHeld && &sheng_display_standby_mmio_exit)sheng_display_standby_mmio_exit();
                         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
                         return;
                     }
@@ -1505,12 +1518,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(ubwc.active) {
             // Never scan out compressed UBWC pixels on the linear fallback register path.
+            if(mmioHeld && &sheng_display_standby_mmio_exit)sheng_display_standby_mmio_exit();
             return;
         }
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[kCtlFlush/4]=0x3;
         __asm__ volatile("dsb sy" ::: "memory");
+        if(mmioHeld && &sheng_display_standby_mmio_exit)sheng_display_standby_mmio_exit();
         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
     }
     // Multi-layer DPU backend flip: never falls back to linear 2-pipe kVig[2] when count > 1 or non-linear/scaled/sub-rect.
@@ -2091,6 +2106,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         pendingE1=stagedE1;
         clearStaged();
         native_legacy_swap_stage(1);
+        if(&sheng_display_standby_wait_awake && !sheng_display_standby_wait_awake()) {
+            transferred=true;
+            finishTransfer(request,true,mach_absolute_time());
+            return;
+        }
         flip(directSlots[slot].iova,stride,&directSlots[slot]);directBoot=false;
         native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
         if(phase1) {
@@ -2197,29 +2217,37 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t latchNow=mach_absolute_time();
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
         const bool late=ns>=50000000ull;
-        const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;
         const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
-        bool counterPending=false;
-        if(ml && ml->pendingHasCounter && nativeDpuBackendHasV2(ops) && ops->frameCounter) {
-            const uint32_t fcNow=ops->frameCounter(ops->context);
-            if(fcNow && fcNow==ml->pendingStartCounter) {
-                counterPending=true;
-            } else if(fcNow) {
-                ml->lastFrameCounter=fcNow;
-                ml->haveFrameCounter=true;
+        uint32_t flush=0;
+        bool pending=false;
+        const bool mmioHeld=&sheng_display_standby_mmio_enter != nullptr;
+        const bool canReadMdp=mmioHeld ? sheng_display_standby_mmio_enter()
+            : !(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated());
+        if(canReadMdp) {
+            flush=mdp?mdp[kCtlFlush/4]:0u;
+            bool counterPending=false;
+            if(ml && ml->pendingHasCounter && nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+                const uint32_t fcNow=ops->frameCounter(ops->context);
+                if(fcNow && fcNow==ml->pendingStartCounter) {
+                    counterPending=true;
+                } else if(fcNow) {
+                    ml->lastFrameCounter=fcNow;
+                    ml->haveFrameCounter=true;
+                }
             }
-        }
-        // Check frameCounter BEFORE calling ops->pollLatched() so pollLatched() never runs a
-        // second time after returning true (which would zero armedKeys into shownKeys and fire
-        // scanoutReleased() prematurely while the frame is still being scanned out).
-        bool pending=counterPending;
-        if(!counterPending || late) {
-            if(backendActive && ops && ops->pollLatched) {
-                uint64_t backendConfirm=0;
-                pending=!ops->pollLatched(ops->context,&backendConfirm) || counterPending;
-            } else if(!counterPending) {
-                pending=(flush&0x3)!=0;
+            // Check frameCounter BEFORE calling ops->pollLatched() so pollLatched() never runs a
+            // second time after returning true (which would zero armedKeys into shownKeys and fire
+            // scanoutReleased() prematurely while the frame is still being scanned out).
+            pending=counterPending;
+            if(!counterPending || late) {
+                if(backendActive && ops && ops->pollLatched) {
+                    uint64_t backendConfirm=0;
+                    pending=!ops->pollLatched(ops->context,&backendConfirm) || counterPending;
+                } else if(!counterPending) {
+                    pending=(flush&0x3)!=0;
+                }
             }
+            if(mmioHeld && &sheng_display_standby_mmio_exit)sheng_display_standby_mmio_exit();
         }
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
         if(pending && !late){armLatchTimer(false);return;}
@@ -2385,6 +2413,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void directToBoot() {
         latchCoarseWake=false;
         if(!directOn || directBoot)return;
+        if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())return;
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
@@ -2901,7 +2930,11 @@ public:
                 hasBackendLayout=false;
                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
             }
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+            if(&sheng_display_standby_wait_awake && !sheng_display_standby_wait_awake()) {
+                transferred=true;
+                finishTransfer(request,true,mach_absolute_time());
+                return true;
+            }
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
             bool armedVblankForCounter=false;
@@ -3040,7 +3073,12 @@ public:
             // Every DPU commit (including single-plane cursor/overlay or background-only updates)
             // must wait for hardware CTL_FLUSH latch before retiring so the next swap cannot
             // overwrite SSPP/LM/CTL shadow registers or pendingFlushMask mid-frame.
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+            if(&sheng_display_standby_wait_awake && !sheng_display_standby_wait_awake()) {
+                mlReleaseReservations();
+                transferred=true;
+                finishTransfer(request,true,mach_absolute_time());
+                return true;
+            }
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
             bool armedVblankForCounter=false;
@@ -3142,7 +3180,13 @@ public:
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
-            directToBoot();
+            if(!(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())) {
+                if(!directBoot && directOn && &sheng_display_standby_wait_awake && !sheng_display_standby_wait_awake()) {
+                    // Display clocks are asleep/quiescing; skip gated MDP MMIO while boot RAM is already black-filled.
+                } else {
+                    directToBoot();
+                }
+            }
             noteScanTaken(request,&scanBlank);
             shadowValid=false;
             transferred=true;
@@ -3225,7 +3269,11 @@ public:
                 }
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
-                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+                if(&sheng_display_standby_wait_awake && !sheng_display_standby_wait_awake()) {
+                    transferred=true;
+                    finishTransfer(request,true,mach_absolute_time());
+                    return;
+                }
                 flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 if(phase1) {
@@ -3246,7 +3294,11 @@ public:
             if(!gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
         }
         if(snapshotPin.deferFallbackKickIfActive())return;
-        if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+        if(&sheng_display_standby_wait_awake && !sheng_display_standby_wait_awake()) {
+            transferred=true;
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);

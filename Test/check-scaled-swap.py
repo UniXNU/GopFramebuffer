@@ -156,7 +156,10 @@ static uint64_t native_legacy_center_half[2];
 static uint64_t native_legacy_early_retires;
 static bool gPanelBlanked = false;
 static void sheng_display_standby_notify(bool) {}
-static void sheng_display_standby_wait_awake(void) {}
+static bool sheng_display_standby_wait_awake(void) { return true; }
+static bool sheng_display_standby_clocks_gated(void) { return false; }
+__attribute__((unused)) static bool sheng_display_standby_mmio_enter(void) { return true; }
+__attribute__((unused)) static void sheng_display_standby_mmio_exit(void) {}
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static struct Counters {
