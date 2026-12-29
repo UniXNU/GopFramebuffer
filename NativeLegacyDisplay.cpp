@@ -342,6 +342,9 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
 extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t level_q16) __attribute__((weak_import));
 extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) __attribute__((weak_import));
 extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t nits_q16) __attribute__((weak_import));
+extern "C" int sheng_dpu9_set_matrix(uint32_t loc,const void *mat) __attribute__((weak_import));
+extern "C" int sheng_dpu9_get_matrix(uint32_t loc,void *mat) __attribute__((weak_import));
+extern "C" int sheng_dpu9_set_swap_matrix(const void *mat,uint32_t func,uint32_t flags) __attribute__((weak_import));
 // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
 extern "C" {volatile uint32_t native_legacy_panel_off=0;}
 extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
@@ -6155,7 +6158,21 @@ public:
     IOReturn setGammaTable(void *) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}
     IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
     IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}
-    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}
+    IOReturn getMatrix(uint32_t loc,void *mat) override {
+        if(!legacyHwColorEnabled())return kIOReturnUnsupported;
+        if(&sheng_dpu9_get_matrix)return sheng_dpu9_get_matrix(loc,mat)==0?kIOReturnSuccess:kIOReturnBadArgument;
+        return kIOReturnSuccess;
+    }
+    IOReturn setMatrix(uint32_t loc,const void *mat) override {
+        if(!legacyHwColorEnabled())return kIOReturnUnsupported;
+        if(&sheng_dpu9_set_matrix)sheng_dpu9_set_matrix(loc,mat);
+        return kIOReturnSuccess;
+    }
+    IOReturn swapSetColorMatrix(void *mat,uint32_t func,uint32_t flags) override {
+        if(!legacyHwColorEnabled())return kIOReturnUnsupported;
+        if(&sheng_dpu9_set_swap_matrix)sheng_dpu9_set_swap_matrix(mat,func,flags);
+        return kIOReturnSuccess;
+    }
 #endif
 #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
     NATIVE_LEGACY_LEAVES(LEAF)
