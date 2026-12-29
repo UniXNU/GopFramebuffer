@@ -33,6 +33,9 @@
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSSymbol.h>
+#include <os/cpp_util.h>
 #endif
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -566,8 +569,33 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t dep
 // copyProperties reads all three, hasValidScore tests the byte, 26C5035r).
 static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
 static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
+// The built-in panel's identity (Xiaomi Pad 6S Pro 12.4 on sheng). SkyLight's built-in display path fixes the vendor to 0x610
+// (DisplayVendorID-610) and decodes ProductAttributes.ProductID only when it is 'A' followed by little-endian ASCII decimal
+// digits: the decoded number (0x8550, DisplayProductID-8550) selects the override. "XMI" is the EDID vendor code 0x61a9.
+static constexpr uint32_t kDisplayLegacyManufacturerID=0x61a9;
+static constexpr uint64_t kDisplayProductIDASCII=0x383231343341ull; // 'A' + "34128"
+static constexpr const char *kDisplayManufacturerID="XMI";
+static constexpr const char *kDisplayProductName="Color LCD";
+struct DisplayTimingMode { uint32_t hz,hfp,hsync,hbp,vfp,vsync,vbp; };
+// The panel's modes follow Linux nt36532e: 60/120 Hz share htotal 3536, 90/50/48/30 Hz use the
+// wider horizontal front porch (htotal 4038) and its frame-rate-control group, and 144 Hz uses
+// the shorter porch (htotal 3286). 120 Hz stays first as the preferred mode.
+static constexpr DisplayTimingMode kDisplayTimingModes[]={
+    {120,392,4,92,26,2,138},
+    {60,392,4,92,2224,2,138},
+    {144,142,4,92,26,2,138},
+    {90,894,4,92,26,2,138},
+    {50,894,4,92,1784,2,138},
+    {48,894,4,92,1949,2,138},
+    {30,894,4,92,4422,2,138},
+};
+static constexpr unsigned kDisplayTimingCount=sizeof(kDisplayTimingModes)/sizeof(kDisplayTimingModes[0]);
 #endif
 static const NativeDpuBackendOps *gDpuBackendOps=nullptr;
+static volatile uint64_t gDisplayModeSwitchTime=0;
+extern "C" uint64_t native_legacy_display_mode_switch_time(void) {
+    return __atomic_load_n(&gDisplayModeSwitchTime,__ATOMIC_ACQUIRE);
+}
 extern "C" volatile uint64_t native_legacy_relbuf_notified=0;
 extern "C" volatile uint64_t native_legacy_latchup_broken=0;
 extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);
@@ -702,6 +730,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOMemoryMap *bootMapping=nullptr;
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
+    IOService *displayChild=nullptr;
+    uint32_t panelRefreshHz=0;
+    uint32_t panelTimingID=kDisplayTimingID;
     bool logicalPM=false;
     bool transferred=false;
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
@@ -821,6 +852,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
     unsigned vsyncHz=0;
     bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
+    unsigned selectedRefreshHz() const {
+        const uint32_t hz=__atomic_load_n(&panelRefreshHz,__ATOMIC_ACQUIRE);
+        return hz?hz:native_legacy_refresh_hz();
+    }
+    uint32_t selectedTimingID() const {return __atomic_load_n(&panelTimingID,__ATOMIC_ACQUIRE);}
     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
@@ -1487,7 +1523,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const bool startReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff &&
                                   (!&sheng_display_standby_mmio_ready || sheng_display_standby_mmio_ready());
             uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
-            if(startReady && ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+            if(startReady && ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:selectedRefreshHz())) {
                 backendActive=true;
             }
         }
@@ -2735,7 +2771,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
     }
     void startVsync() {
-        unsigned hz=native_legacy_refresh_hz();
+        unsigned hz=selectedRefreshHz();
         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
         IOWorkLoop *loop=getWorkLoop();
         if(!loop)return;
@@ -4459,9 +4495,9 @@ public:
         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
-        unsigned hz=native_legacy_refresh_hz();
-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display.
+        unsigned hz=selectedRefreshHz();
+        if(primary && hz && hz<=240)native_legacy_set_refresh_properties(this);
         {
             unsigned blCtrl=1;PE_parse_boot_argn("backlight-control",&blCtrl,sizeof(blCtrl));
             if(blCtrl!=0)setProperty("NativeSandboxGrantProcess","backboardd,WindowServer,corebrightnessd");
@@ -4483,8 +4519,8 @@ public:
     // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
-        unsigned hz=native_legacy_refresh_hz();
-        if(hz<=60 || hz>240)return true;
+        unsigned hz=selectedRefreshHz();
+        if(!hz || hz>240)return true;
         unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
         const uint64_t interval=(1ull<<32)/hz;
         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
@@ -5940,38 +5976,50 @@ public:
     static bool putPoint(OSDictionary *d,const char *key,uint32_t x,uint32_t y) {
         OSDictionary *v=point(x,y);bool ok=v && d->setObject(key,v);OSSafeReleaseNULL(v);return ok;
     }
-    // The display as macOS reads it: one timing element and one color element, the display attributes, the transport and the
-    // source and scaling limits, as the virtual-machine display (AppleParavirtDisplay) publishes them for its single mode.
-    // What is measured: the active size is the GOP mode this backend scans out, the refresh rate is the rate of its own refresh
-    // tick (vsync=, 60 by default). What is derived: the blanking, from the CVT reduced-blanking rule for that size (a GOP display
-    // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
-    // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
+    // The display as macOS reads it: one color element, seven timing elements (120 Hz preferred), the display identity,
+    // the transport and the source and scaling limits. The timings are the panel's own modes; their active size is the GOP mode
+    // this backend scans out. The color element is 8-bit RGB SDR with sRGB chromaticities.
     bool publishDisplayAttributes(uint32_t width,uint32_t height) {
-        unsigned hz=120;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=120;
-        uint8_t timingData[80]={};
-        uint32_t hTotal=width+160,vTotal=height+23;
-        auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
-        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);
-        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
-        word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
-        OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
+        const unsigned preferredIndex=0,preferredHz=kDisplayTimingModes[preferredIndex].hz;
+        __atomic_store_n(&panelRefreshHz,preferredHz,__ATOMIC_RELEASE);
+        __atomic_store_n(&panelTimingID,uint32_t(kDisplayTimingID+preferredIndex),__ATOMIC_RELEASE);
         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
-        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
-        bool done=false;
+        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*allTimings=OSArray::withCapacity(kDisplayTimingCount),*timingColors=OSArray::withCapacity(1);
+        bool done=false,timingsOk=false;
         do {
-            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
-               !colors || !timings || !timingColors)break;
-            auto ident=[](OSObject *element,uint64_t id){
-                auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;
+            if(!color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
+               !colors || !timings || !allTimings || !timingColors)break;
+            auto ident=[](OSObject *element,uint64_t id,uint32_t score){
+                auto base=reinterpret_cast<uint8_t *>(element);
                 memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);
             };
-            ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
-            if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
-            native_legacy_ioav_timing_colors(timing,timingColors);
-            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
-               !putString(product,"ProductName","UniXNU Display"))break;
+            ident(color,kDisplayColorID,uint32_t(kDisplayColorID));
+            if(!colors->setObject(color) || !timingColors->setObject(color))break;
+            timingsOk=true;
+            for(unsigned i=0;i<kDisplayTimingCount;++i) {
+                const DisplayTimingMode &m=kDisplayTimingModes[i];
+                const uint32_t hTotal=width+m.hfp+m.hsync+m.hbp,vTotal=height+m.vfp+m.vsync+m.vbp;
+                uint8_t timingData[80]={};
+                auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
+                word(4,hTotal);word(8,width);word(12,m.hsync);word(16,m.hbp);word(20,m.hfp);word(28,1);
+                word(36,vTotal);word(40,height);word(44,m.vsync);word(48,m.vbp);word(52,m.vfp);word(56,m.hz<<16);
+                word(68,(uint32_t)((uint64_t)hTotal*vTotal*m.hz));
+                OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
+                if(!timing){timingsOk=false;break;}
+                ident(timing,kDisplayTimingID+i,1000+kDisplayTimingCount-i);
+                native_legacy_ioav_timing_colors(timing,timingColors);
+                if(!allTimings->setObject(timing) || (i==preferredIndex && !timings->setObject(timing))){OSSafeReleaseNULL(timing);timingsOk=false;break;}
+                OSSafeReleaseNULL(timing);
+            }
+            if(!timingsOk)break;
+            if(!putString(product,"ManufacturerID",kDisplayManufacturerID) ||
+               !putNumber(product,"LegacyManufacturerID",kDisplayLegacyManufacturerID) ||
+               !putNumber(product,"ProductID",kDisplayProductIDASCII,64) ||
+               !putNumber(product,"SerialNumber",(uint64_t(width)<<16)|height) ||
+               !putString(product,"ProductName",kDisplayProductName) ||
+               !putNumber(product,"WeekOfManufacture",1) || !putNumber(product,"YearOfManufacture",2024))break;
             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
                !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
             if(!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse) || !attributes->setObject("ProductAttributes",product) ||
@@ -5996,7 +6044,7 @@ public:
             // Without these, SLSSetDisplayRotation switches the display to an unsupported rotated mode,
             // swap validation rejects the new dimensions and the panel falls back to the boot framebuffer.
             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
-                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&
+                 setProperty("TimingElements",allTimings) && setProperty("PreferredTimingElements",timings) &&
                  setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&
                  setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&
                  setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&
@@ -6004,7 +6052,7 @@ public:
         } while(false);
         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
         OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
-        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
+        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(allTimings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);
         return done;
     }
     // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
@@ -6037,9 +6085,11 @@ public:
         uint8_t edid[256]={};
         static const uint8_t header[8]={0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00};
         memcpy(edid,header,8);
-        edid[8]=0x55;edid[9]=0xd8;            // manufacturer "UNX", as the display attributes' ManufacturerID
-        edid[10]=0x01;                         // product 1
-        edid[17]=2026-1990;edid[18]=1;edid[19]=4;   // EDID 1.4
+        edid[8]=0x61;edid[9]=0xa9;            // manufacturer "XMI", as the display attributes' LegacyManufacturerID
+        edid[10]=0x50;edid[11]=0x85;          // product 0x8550, DisplayProductID-8550
+        const uint32_t serial=(uint32_t(width)<<16)|height;
+        memcpy(edid+12,&serial,4);
+        edid[16]=1;edid[17]=2024-1990;edid[18]=1;edid[19]=4;   // week 1, 2024, EDID 1.4
         edid[20]=0xa0;                         // digital, 8 bits per color
         uint32_t pitch=0;
         uint32_t widthMm=0,heightMm=0;
@@ -6061,7 +6111,7 @@ public:
         d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)((vFront&0xf)<<4|(vSync&0xf));d[11]=0;
         d[12]=(uint8_t)widthMm;d[13]=(uint8_t)heightMm;d[14]=(uint8_t)(((widthMm>>8)&0xf)<<4|((heightMm>>8)&0xf));
         d[17]=0x1a;                            // digital separate sync, h- v+ (CVT reduced blanking)
-        static const uint8_t name[18]={0,0,0,0xfc,0,'U','n','i','X','N','U','\n',' ',' ',' ',' ',' ',' '};
+        static const uint8_t name[18]={0,0,0,0xfc,0,'C','o','l','o','r',' ','L','C','D','\n',' ',' ',' '};
         memcpy(edid+72,name,18);
         for(unsigned at=90;at<126;at+=18)edid[at+3]=0x10;   // dummy descriptors
         edid[126]=1;
@@ -6092,11 +6142,20 @@ public:
         else release();
     }
     // The IODisplay class is IOGraphicsFamily's, loaded here if nothing has loaded it yet (outside the framebuffer's start).
+    // Wait for the class to appear after the kext load, and keep the attached object: the parent's child list does not own a
+    // reference, so releasing the alloc reference would destroy the display CoreDisplay reads its identity from.
     static void attachDisplayObject(void *context,wait_result_t) {
         NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
-        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
-        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
-        IOService *display=OSDynamicCast(IOService,object);
+        OSObject *object=nullptr;IOService *display=nullptr;OSReturn loaded=kOSReturnError;
+        for(unsigned attempt=0;attempt<50 && !display;++attempt) {
+            loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+            if(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError) {
+                object=OSMetaClass::allocClassWithName("IODisplay");
+                display=OSDynamicCast(IOService,object);
+                if(!display)OSSafeReleaseNULL(object);
+            }
+            if(!display)IOSleep(100);
+        }
         OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
         bool attached=false;
         if(display && edid && display->init()) {
@@ -6106,6 +6165,10 @@ public:
             display->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|bytes[11]<<8),32);
             display->setName("NativeDisplay");
             attached=display->attach(self);
+            if(attached) {
+                display->retain();
+                self->displayChild=display;
+            }
         }
         IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
         OSSafeReleaseNULL(object);
@@ -6119,7 +6182,22 @@ public:
     // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
     uint32_t colorRemapMode=0;
     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
-        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
+        if(colorID!=kDisplayColorID)return kIOReturnBadArgument;
+        const uint32_t index=timingID-uint32_t(kDisplayTimingID);
+        if(index>=kDisplayTimingCount)return kIOReturnBadArgument;
+        if(timingID!=selectedTimingID())__atomic_store_n(&gDisplayModeSwitchTime,mach_absolute_time(),__ATOMIC_RELEASE);
+        const uint32_t hz=kDisplayTimingModes[index].hz;
+        if(hz!=selectedRefreshHz()) {
+            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+            if(ops && ops->setRefreshRate && !ops->setRefreshRate(ops->context,hz))return kIOReturnUnsupported;
+            __atomic_store_n(&panelRefreshHz,hz,__ATOMIC_RELEASE);
+            uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
+            vsyncHz=hz;if(interval)vsyncInterval=interval;
+            __atomic_store_n(&measuredPeriod,0ull,__ATOMIC_RELEASE);
+            periodEst.reset();lastConfirmedLatchAbs=0;vsyncPllAnchor=0;
+            if(vsyncTimer)native_legacy_set_refresh_properties(this);
+        }
+        __atomic_store_n(&panelTimingID,timingID,__ATOMIC_RELEASE);
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
         return kIOReturnSuccess;
@@ -6128,7 +6206,7 @@ public:
     IOReturn getDigitalModeBlock(task_t,uint32_t block,uint32_t offset,const uint64_t *,uint32_t parameterCount,uint8_t *output,size_t length) const override {
         // macOS IOMobileFramebufferGetDigitalOutMode queries the fixed 44-byte block 65.
         if(block!=65)return kIOReturnUnsupported;
-        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),uint32_t(kDisplayTimingID)};
+        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),selectedTimingID()};
         if(offset!=0 || parameterCount!=0 || !output || length!=sizeof(mode))return kIOReturnBadArgument;
         if(!primary || !bootMapping)return kIOReturnNotReady;
         memcpy(output,mode,sizeof(mode));
@@ -6161,7 +6239,61 @@ public:
     NATIVE_LEGACY_LEAVES(LEAF)
 #undef LEAF
 };
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+static const OSMetaClass *gShengDisplayCompatMeta = nullptr;
+// SPDisplaysReporter (macOS 27.3) only enumerates display objects conforming to AppleCLCD, AppleCLCD2 or
+// IOMobileFramebufferShim. This board has none of those kexts loaded, so register one accepted metaclass name
+// above NativeLegacyDisplay; the existing class hierarchy stays intact for IOService and IOMobileFramebufferLegacy casts.
+NativeLegacyDisplay::MetaClass NativeLegacyDisplay::gMetaClass;
+const OSMetaClass * const NativeLegacyDisplay::metaClass = &NativeLegacyDisplay::gMetaClass;
+const OSMetaClass * const NativeLegacyDisplay::superClass = &IOMobileFramebufferLegacy::gMetaClass;
+NativeLegacyDisplay::NativeLegacyDisplay(const OSMetaClass *meta) : IOMobileFramebufferLegacy(meta) {}
+NativeLegacyDisplay::~NativeLegacyDisplay() {OSSafeReleaseNULL(displayChild);}
+const OSMetaClass *NativeLegacyDisplay::getMetaClass() const
+{
+    const OSMetaClass *meta = __atomic_load_n(&gShengDisplayCompatMeta, __ATOMIC_ACQUIRE);
+    return meta ? meta : &gMetaClass;
+}
+OSMetaClassConstructorInit(NativeLegacyDisplay, IOMobileFramebufferLegacy, )
+OSDefineDefaultStructors(NativeLegacyDisplay, IOMobileFramebufferLegacy)
+
+class ShengDisplayShimMeta : public OSMetaClass {
+public:
+    ShengDisplayShimMeta(const char *name, const OSMetaClass *superClass, unsigned int classSize)
+        : OSMetaClass(name, superClass, classSize) {}
+    OSObject *alloc() const override { return nullptr; }
+};
+alignas(ShengDisplayShimMeta) static unsigned char gShengDisplayShimMetaStorage[sizeof(ShengDisplayShimMeta)];
+
+static void sheng_display_compat_meta_init(void)
+{
+    static const char *const names[] = {"IOMobileFramebufferShim", "AppleCLCD2", "AppleCLCD"};
+    const char *chosen = nullptr;
+    for (const char *name : names) {
+        const OSSymbol *symbol = OSSymbol::withCString(name);
+        const OSMetaClass *existing = symbol ? OSMetaClass::getMetaClassWithName(symbol) : nullptr;
+        OSSafeReleaseNULL(symbol);
+        if (!existing) { chosen = name; break; }
+    }
+    if (!chosen) {
+        IOLog("NativeLegacyDisplay: compatible display meta unavailable\n");
+        return;
+    }
+    ShengDisplayShimMeta *meta = ::new (gShengDisplayShimMetaStorage) ShengDisplayShimMeta(
+        chosen, NativeLegacyDisplay::metaClass, NativeLegacyDisplay::metaClass->getClassSize());
+    __atomic_store_n(&gShengDisplayCompatMeta, meta, __ATOMIC_RELEASE);
+    IOLog("NativeLegacyDisplay: compatible display meta %s\n", chosen);
+}
+
+namespace {
+struct ShengDisplayCompatRegistrar {
+    ShengDisplayCompatRegistrar() { sheng_display_compat_meta_init(); }
+};
+}
+static ShengDisplayCompatRegistrar gShengDisplayCompatRegistrar;
+#else
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
+#endif
 extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,uint64_t time1,uint64_t time2) {
     if(!display || !swapID)return kIOReturnBadArgument;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
