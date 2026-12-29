@@ -33,6 +33,9 @@
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSSymbol.h>
+#include <os/cpp_util.h>
 #endif
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -6161,7 +6164,61 @@ public:
     NATIVE_LEGACY_LEAVES(LEAF)
 #undef LEAF
 };
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+static const OSMetaClass *gShengDisplayCompatMeta = nullptr;
+// SPDisplaysReporter (macOS 27.3) only enumerates display objects conforming to AppleCLCD, AppleCLCD2 or
+// IOMobileFramebufferShim. This board has none of those kexts loaded, so register one accepted metaclass name
+// above NativeLegacyDisplay; the existing class hierarchy stays intact for IOService and IOMobileFramebufferLegacy casts.
+NativeLegacyDisplay::MetaClass NativeLegacyDisplay::gMetaClass;
+const OSMetaClass * const NativeLegacyDisplay::metaClass = &NativeLegacyDisplay::gMetaClass;
+const OSMetaClass * const NativeLegacyDisplay::superClass = &IOMobileFramebufferLegacy::gMetaClass;
+NativeLegacyDisplay::NativeLegacyDisplay(const OSMetaClass *meta) : IOMobileFramebufferLegacy(meta) {}
+NativeLegacyDisplay::~NativeLegacyDisplay() {}
+const OSMetaClass *NativeLegacyDisplay::getMetaClass() const
+{
+    const OSMetaClass *meta = __atomic_load_n(&gShengDisplayCompatMeta, __ATOMIC_ACQUIRE);
+    return meta ? meta : &gMetaClass;
+}
+OSMetaClassConstructorInit(NativeLegacyDisplay, IOMobileFramebufferLegacy, )
+OSDefineDefaultStructors(NativeLegacyDisplay, IOMobileFramebufferLegacy)
+
+class ShengDisplayShimMeta : public OSMetaClass {
+public:
+    ShengDisplayShimMeta(const char *name, const OSMetaClass *superClass, unsigned int classSize)
+        : OSMetaClass(name, superClass, classSize) {}
+    OSObject *alloc() const override { return nullptr; }
+};
+alignas(ShengDisplayShimMeta) static unsigned char gShengDisplayShimMetaStorage[sizeof(ShengDisplayShimMeta)];
+
+static void sheng_display_compat_meta_init(void)
+{
+    static const char *const names[] = {"IOMobileFramebufferShim", "AppleCLCD2", "AppleCLCD"};
+    const char *chosen = nullptr;
+    for (const char *name : names) {
+        const OSSymbol *symbol = OSSymbol::withCString(name);
+        const OSMetaClass *existing = symbol ? OSMetaClass::getMetaClassWithName(symbol) : nullptr;
+        OSSafeReleaseNULL(symbol);
+        if (!existing) { chosen = name; break; }
+    }
+    if (!chosen) {
+        IOLog("NativeLegacyDisplay: compatible display meta unavailable\n");
+        return;
+    }
+    ShengDisplayShimMeta *meta = ::new (gShengDisplayShimMetaStorage) ShengDisplayShimMeta(
+        chosen, NativeLegacyDisplay::metaClass, NativeLegacyDisplay::metaClass->getClassSize());
+    __atomic_store_n(&gShengDisplayCompatMeta, meta, __ATOMIC_RELEASE);
+    IOLog("NativeLegacyDisplay: compatible display meta %s\n", chosen);
+}
+
+namespace {
+struct ShengDisplayCompatRegistrar {
+    ShengDisplayCompatRegistrar() { sheng_display_compat_meta_init(); }
+};
+}
+static ShengDisplayCompatRegistrar gShengDisplayCompatRegistrar;
+#else
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
+#endif
 extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,uint64_t time1,uint64_t time2) {
     if(!display || !swapID)return kIOReturnBadArgument;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
