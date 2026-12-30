@@ -253,6 +253,7 @@ struct Display {
     unsigned handoffCalls = 0, flipCalls = 0, retireCalls = 0;
 
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
+    void consoleDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     void handOffConsole() { ++handoffCalls; }
     bool isValidated(const OriginalLegacySwapRequest *r) const {
         for (auto *e : validated) if (e && e == r) return true;

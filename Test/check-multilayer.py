@@ -462,6 +462,7 @@ struct Display {
     bool gpuLayersReady = true;
 
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
+    void consoleDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     static uint32_t halfOfferFormat() { return NGP_RGBA16F_LINEAR; }
     uint64_t nowUs() const { return gNowUs; }
     bool vsyncWanted() const { return vsyncWantedFlag; }

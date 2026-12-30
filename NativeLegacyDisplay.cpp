@@ -63,6 +63,9 @@ extern "C" void native_legacy_retirement_observed(IOService *);
 extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
 // Optional board GPU DCVS demand hint when a direct-scanout swap enters a producer fence wait.
 extern "C" void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
+// A board whose display engine scales gives the size the system renders at here; without it, or when it answers false, that is the size of
+// the boot framebuffer. The boot framebuffer keeps its own size (consoleDimensions).
+extern "C" bool native_legacy_canvas(uint32_t consoleWidth,uint32_t consoleHeight,uint32_t *width,uint32_t *height) __attribute__((weak_import));
 // Optional board hardware DPU VBlank IRQ hooks.
 extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
 extern "C" void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
@@ -581,6 +584,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOMemoryMap *bootMapping=nullptr;
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
+    uint32_t consoleWidth=0,consoleHeight=0;
+    void consoleDimensions(uint32_t *width,uint32_t *height) const {*width=consoleWidth;*height=consoleHeight;}
     bool logicalPM=false;
     bool transferred=false;
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
@@ -2847,7 +2852,7 @@ public:
         if(plan.blank) {
             if((plan.background & 0x00ffffffu)==0u) {
                 PE_Video blank={};
-                uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+                uint32_t bw=0,bh=0;consoleDimensions(&bw,&bh);
                 const uint64_t blankLength=uint64_t(bw)*bh*4;
                 if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
                    blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
@@ -3136,7 +3141,7 @@ public:
         if(!surface) {
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
-            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+            uint32_t bw=0,bh=0;consoleDimensions(&bw,&bh);
             uint64_t blankLength=(uint64_t)bw*bh*4;
             if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
                blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
@@ -3969,12 +3974,17 @@ public:
         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                    mapping->getLength()==video.v_rowBytes*video.v_height;
         if(valid) {
-            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
+            consoleWidth=(uint32_t)video.v_width;consoleHeight=(uint32_t)video.v_height;
+            uint32_t canvasWidth=consoleWidth,canvasHeight=consoleHeight;
+            if(!&native_legacy_canvas || !native_legacy_canvas(consoleWidth,consoleHeight,&canvasWidth,&canvasHeight)) {
+                canvasWidth=consoleWidth;canvasHeight=consoleHeight;
+            }
+            installBootDimensions(canvasWidth,canvasHeight);
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-            valid=width==video.v_width && height==video.v_height;
+            valid=width==canvasWidth && height==canvasHeight;
             if(valid) {
                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
-                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+                valid=native_legacy_gop_mapping_observed(this,bootMapping,consoleWidth,consoleHeight);
 #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
                 if(valid)valid=installDefaultSurface(width,height);
