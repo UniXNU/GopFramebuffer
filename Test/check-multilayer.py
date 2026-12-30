@@ -77,6 +77,7 @@ static constexpr unsigned kRequestSurfaces = 3336;
 static uint64_t mach_continuous_time() { return 0; }
 static constexpr unsigned kRequestSwapInfoA = 1200;
 static uint32_t native_legacy_frame_lag[8];
+static uint64_t native_legacy_frame_log[1024][3]; static uint32_t native_legacy_frame_log_count;
 
 struct IOLock { int dummy; };
 static void IOLockLock(IOLock *) {}
@@ -463,6 +464,7 @@ struct Display {
 
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     void consoleDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
+    uint64_t validatedMachAt(const OriginalLegacySwapRequest *r) const { return mlValidatedMachAt(r); }
     static uint32_t halfOfferFormat() { return NGP_RGBA16F_LINEAR; }
     uint64_t nowUs() const { return gNowUs; }
     bool vsyncWanted() const { return vsyncWantedFlag; }

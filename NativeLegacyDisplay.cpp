@@ -168,6 +168,8 @@ extern "C" { volatile uint32_t native_legacy_scan_return[3]; }
 /* M4.8 Component D: 7-bin Requested_presentation lag histogram in rounded refresh periods
  * ([0..6] = {-2, -1, 0, +1, +2, +3, 4+}, [7] = unknown). */
 extern "C" { volatile uint32_t native_legacy_frame_lag[8]; }
+// The last frames shown: accepted, requested and shown times (mach absolute), sysctl kern.unixnu_frame_log.
+extern "C" { volatile uint64_t native_legacy_frame_log[1024][3]; volatile uint32_t native_legacy_frame_log_count; }
 /* Swaps wait for their Requested_presentation (gop-timed-present). */
 extern "C" { volatile uint32_t native_legacy_timed_present; }
 /* The frame whose GPU fence the display waits for: [0] its number while it is pending (0 none), [1] the time the swap asked to be shown at
@@ -2260,6 +2262,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const uint64_t shownCont=native_timed_present::continuousTime(latchNow,nowAbs,nowCont);
             const unsigned bin=native_timed_present::lagBin(requested,shownCont,vsyncInterval);
             __atomic_fetch_add(&native_legacy_frame_lag[bin],1u,__ATOMIC_RELAXED);
+            {
+                volatile uint64_t *row=native_legacy_frame_log[native_legacy_frame_log_count&1023];
+                row[0]=validatedMachAt(latchRequest);row[1]=requested>nowCont-nowAbs?requested-(nowCont-nowAbs):0;row[2]=latchNow;
+                native_legacy_frame_log_count=native_legacy_frame_log_count+1;
+            }
         } else {
             periodEst.spanCount=0;
             lastConfirmedLatchAbs=0;
