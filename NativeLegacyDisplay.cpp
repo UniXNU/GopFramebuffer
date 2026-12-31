@@ -29,6 +29,9 @@
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+#ifndef NATIVE_LEGACY_SWAP_INFO
+#define NATIVE_LEGACY_SWAP_INFO 1
+#endif
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/OSKextLib.h>
 #include <kern/thread.h>
@@ -550,13 +553,15 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
     }
     return true;
 }
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-// macOS: the family's swap-info sender (swap_info_notify_dispatch_gated, bound by the build) and this kernel's own async result
-// sender (protected in IOUserClient.h).
+#if defined(NATIVE_LEGACY_SWAP_INFO) && NATIVE_LEGACY_SWAP_INFO
+// The family's swap-info sender (swap_info_notify_dispatch_gated, bound by the build) and this kernel's own async result sender
+// (protected in IOUserClient.h).
 extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob);
-extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);
 IOReturn nativeSendAsyncResult(io_user_reference_t *reference,IOReturn result,io_user_reference_t *args,UInt32 count,IOOptionBits options)
     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
+#endif
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);
 // macOS reads the display's modes from its timing and color elements (CoreDisplay, WindowServer): IOAVFamily's constructors, bound
 // by the build (IOAVVideoTimingElement::withData, ::setColorElements, IOAVVideoColorElement::withCapabilities). The enumerations
 // are passed as their integer values.
@@ -2264,7 +2269,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             __atomic_fetch_add(&native_legacy_frame_lag[bin],1u,__ATOMIC_RELAXED);
             {
                 volatile uint64_t *row=native_legacy_frame_log[native_legacy_frame_log_count&1023];
-                row[0]=validatedMachAt(latchRequest);row[1]=requested>nowCont-nowAbs?requested-(nowCont-nowAbs):0;row[2]=latchNow;
+                row[0]=validatedMachAt(latchRequest);row[1]=nowCont>nowAbs && requested>nowCont-nowAbs?requested-(nowCont-nowAbs):requested;row[2]=latchNow;
                 native_legacy_frame_log_count=native_legacy_frame_log_count+1;
             }
         } else {
@@ -3401,11 +3406,12 @@ public:
         scanReturnRetired(request);
         stat(11);note(6,-1,request);
         removeValidated(request);
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+#if defined(NATIVE_LEGACY_SWAP_INFO) && NATIVE_LEGACY_SWAP_INFO
         // Verified against macOS 26C5035r IOMobileFramebuffer.framework: _iomfb_SwapSetTimestamps converts
         // Requested_presentation abs->cont via _kern_ingest_timestamp (0x1b5edca10), and _FrameInfoNotifyFunc
         // (0x1b5ee0b28) -> _adjust_ni_timestamp (0x1b5edfedc) -> _kern_egest_timestamp (0x1b5edca54) converts
-        // Presentation_time & Requested_presentation cont->abs (matching SwitchFrameInfo.h:10-13).
+        // Presentation_time & Requested_presentation cont->abs (matching SwitchFrameInfo.h:10-13). iOS 24A446 does the same
+        // (_kern_ingest_timestamp 0x22ac0c150, _kern_egest_timestamp 0x22ac3f7b4).
         const uint64_t nowAbs=mach_absolute_time();
         pendingSwapAbsTime=confirmedTime?confirmedTime:nowAbs;
         if(confirmedTime) {
@@ -3500,8 +3506,8 @@ public:
         IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
     }
 #endif
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-    // macOS: the family calls this slot (notify_swap_done_gated) as the current swap completes. Its swap info goes to the clients
+#if defined(NATIVE_LEGACY_SWAP_INFO) && NATIVE_LEGACY_SWAP_INFO
+    // The family calls this slot (notify_swap_done_gated) as the current swap completes. Its swap info goes to the clients
     // that asked for it (swap_info_notify_dispatch_gated, which calls doSwapInfoNotify per request) unless notifications are held,
     // then the held ones go first. Layout and words as the virtual-machine display fills them: swap ID, then the family's swap time,
     // 0, and the swap's two completion words.
@@ -3510,6 +3516,7 @@ public:
     static constexpr unsigned kSwapInfoRing=6;
     SwapInfo swapInfo[kSwapInfoRing];   // no initializers: IOKit objects are allocated zeroed (see validatedAt)
     unsigned swapInfoRead,swapInfoWrite;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     static bool legacySwapTimeEnabled() {
         static int cached=-1;
         if(cached<0) {
@@ -3519,6 +3526,8 @@ public:
         }
         return cached!=0;
     }
+#endif
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     static bool legacyRelbufInfoEnabled() {
         static int cached=-1;
         if(cached<0) {
@@ -3528,24 +3537,32 @@ public:
         }
         return cached!=0;
     }
+#endif
     IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *,uint32_t) override {
         auto self=reinterpret_cast<unsigned char *>(this);
         const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));
         uint32_t dropped=0;
         if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);
         if(!swap || dropped)return kIOReturnUnsupported;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(swapID && legacyRelbufInfoEnabled()) {
             const uint64_t absTs=pendingSwapAbsTime?pendingSwapAbsTime:mach_absolute_time();
             (void)native_legacy_relbuf_notify(this,swapID,absTs,absTs);
         }
+#endif
         SwapInfo &info=swapInfo[swapInfoWrite];
         info={};info.swapID=swapID;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(legacySwapTimeEnabled()) info.words[0]=pendingSwapTime;
         else memcpy(&info.words[0],self+kLegacySwapInfoTime,8);
+#else
+        info.words[0]=pendingSwapTime;
+#endif
         native_legacy_c2_stats[3]=native_legacy_c2_stats[3]+1;
         if(info.words[0])native_legacy_c2_stats[4]=native_legacy_c2_stats[4]+1;
         memcpy(&info.words[2],swap+kRequestSwapInfoA,8);
         uint32_t second=0;memcpy(&second,swap+kRequestSwapInfoB,4);info.words[3]=second;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         uint16_t held=0;memcpy(&held,self+kLegacySwapInfoHeld,2);
         if(held){
             const unsigned next=(swapInfoWrite+1)%kSwapInfoRing;
@@ -3553,6 +3570,7 @@ public:
             swapInfoWrite=next;
             return kIOReturnSuccess;
         }
+#endif
         for(;swapInfoRead!=swapInfoWrite;swapInfoRead=(swapInfoRead+1)%kSwapInfoRing)native_legacy_swap_info_dispatch(this,&swapInfo[swapInfoRead]);
         native_legacy_swap_info_dispatch(this,&info);
         return kIOReturnSuccess;
@@ -3603,8 +3621,10 @@ public:
     }
     // No factory calibration or CRC on a GOP scanout; reset type-3 notify mask & last_time on unsubscribe
     // so re-subscription starts with delta == 0 and no stale mask persists.
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     IOReturn factoryPortal(void *,task_t) override {return kIOReturnUnsupported;}
     IOReturn executeFactoryConfigurations() override {return kIOReturnUnsupported;}
+#endif
     IOReturn setFrameInfoNotificationState(void *request,bool enable) override {
         if(!enable && request) {
             auto r=static_cast<unsigned char *>(request);
@@ -3614,7 +3634,9 @@ public:
         }
         return kIOReturnSuccess;
     }
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     IOReturn notifyCrcReady(uint32_t) override {return kIOReturnSuccess;}
+#endif
 #else
     IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
         // The original completion helper passes null optional outputs and
@@ -3946,7 +3968,7 @@ public:
         native_legacy_c2_stats[0]=native_legacy_c2_stats[0]+1;
         if(!count || !key || !mask)return kIOReturnBadArgument;
         *count=0;*mask=0;bzero(key,64);
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+#if defined(NATIVE_LEGACY_SWAP_INFO) && NATIVE_LEGACY_SWAP_INFO
         if(!legacyFrameInfoEnabled())return kIOReturnUnsupported;
         static const char kKeys[3][24] __attribute__((section("__DATA_CONST,__const")))={
             "Presentation_time",
