@@ -3450,11 +3450,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // latched display-sleep swap can still retire without being stalled by the 5 s SwapWait
     // timeout. Standby modes that actually gate the display report false from the board hook;
     // outside system sleep the logical standby flags still gate MMIO as before.
+    bool acceptHardwareAwakeNow() {
+        if(systemSleepingNow() || panelPowerOff)return false;
+        if(!isBlankIntentAuthorized())return false;
+        if(!&sheng_display_standby_mmio_ready || !sheng_display_standby_mmio_ready())return false;
+        StandbySpinGuard guard(gBlankIntentLock);
+        if(!ownsBlankIntentLocked())return false;
+        gPhysicalStandbyOff=false;
+        gStandbyEntryPending=false;
+        gBlankIntentStandbyOff=false;
+        __atomic_store_n(&notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+        displayAwakeConfirmed=true;
+        standbyRequested=false;
+        return true;
+    }
     bool displayHardwareReady() {
         if(!isBlankIntentAuthorized())return false;
         if(&sheng_display_standby_mmio_ready) {
             if(!sheng_display_standby_mmio_ready())return false;
             if(systemSleepingNow())return true;
+            if(acceptHardwareAwakeNow())return true;
             StandbySpinGuard guard(gBlankIntentLock);
             if(gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff)return false;
             return true;
@@ -3471,6 +3486,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
            &sheng_display_standby_mmio_ready && sheng_display_standby_mmio_ready()) {
             return WakeStatus::Ready;
         }
+        if(acceptHardwareAwakeNow())return WakeStatus::Ready;
         if(!&sheng_display_standby_wait_awake) {
             if(panelPowerOff || systemSleepingNow())return WakeStatus::Failed;
             if(&sheng_display_standby_mmio_ready && !&sheng_display_standby_notify) {
@@ -4337,7 +4353,10 @@ public:
             if(isOwner) {
                 standbyRequested=false;
                 notifyWakeLocked();
-                if(!blanked) {
+                if(acceptHardwareAwakeNow()) {
+                    // Hardware is already reachable: clear any stale logical standby state so the
+                    // first frame after wake passes waitDisplayAwake/displayHardwareReady at once.
+                } else if(!blanked) {
                     if(&sheng_display_standby_mmio_ready &&
                        (!&sheng_display_standby_wait_awake || !__atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE))) {
                         (void)displayMmioReady();
