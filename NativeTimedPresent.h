@@ -125,6 +125,16 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
     return ordinary && c.phasedOrdinary ? Decision::Ordinary : Decision::Early;
 }
 
+// When a swap goes to a display that has nothing in transmission: 1/8 into the refresh before the one nearest its target (absolute time).
+// Without a recent refresh to count from, CoreAnimation's own offset places it: its targets lie 1/8 of a period before their refresh.
+inline uint64_t idleRelease(uint64_t requested, const Clock &c)
+{
+    if (!c.lastFrameEnd || requested <= c.lastFrameEnd || requested - c.lastFrameEnd > c.period * kMaxPhaseAgePeriods)
+        return requested > c.period ? requested - (c.period * 3) / 4 : 0;
+    const uint64_t refresh = c.lastFrameEnd + ((requested - c.lastFrameEnd + c.period / 2) / c.period) * c.period;
+    return refresh - (c.period * 7) / 8;
+}
+
 inline uint64_t continuousTime(uint64_t absolute, uint64_t nowAbsolute, uint64_t nowContinuous)
 {
     return nowContinuous >= nowAbsolute ? absolute + (nowContinuous - nowAbsolute) : absolute;

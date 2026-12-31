@@ -697,7 +697,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // The refresh tick runs on the family's work loop, the loop of the command gate that registers and removes the vsync clients, so the
     // client queue (kLegacyVsyncClients) never changes while the sender walks it.
-    IOTimerEventSource *vsyncTimer=nullptr;
+    IOTimerEventSource *vsyncTimer=nullptr,*holdTimer=nullptr;
     uint64_t vsyncInterval=0,vsyncNext=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0;
     uint64_t measuredPeriod=0,lastConfirmedLatchAbs=0;
     native_timed_present::PeriodEstimator periodEst={};
@@ -1252,9 +1252,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     bool presentNotDue(const OriginalLegacySwapRequest *request) {
         if(!native_legacy_timed_present || !request || !vsyncInterval)return false;
-        // A held swap needs a wake: the vsync tick, the latch of the swap before it, or a timer of its own. iOS registers no vsync client.
-        const bool ownWake=!vsyncArmed && !latchRequest;
-        if(ownWake && (native_legacy_timed_present!=2 || !vsyncTimer))return false;
+        const bool exact=native_legacy_timed_present==2 && holdTimer;
+        if(!exact && !vsyncArmed && !latchRequest)return false;
         uint64_t requested=0;
         memcpy(&requested,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(requested));
         if(!requested)return false;
@@ -1262,19 +1261,25 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t nowCont=mach_continuous_time();
         const uint64_t nowAbs=mach_absolute_time();
         const uint64_t effPeriod=measuredPeriod?measuredPeriod:vsyncInterval;
-        const native_timed_present::Clock clock={nowAbs,nowCont,vsyncPllAnchor,effPeriod,horizon,validatedMachAt(request),false,measuredPeriod!=0,native_legacy_timed_present==2};
+        const native_timed_present::Clock clock={nowAbs,nowCont,vsyncPllAnchor,effPeriod,horizon,validatedMachAt(request),false,measuredPeriod!=0,exact};
         const auto d=native_timed_present::decide(requested,clock);
         if(d==native_timed_present::Decision::LatchupBroken) {
             __atomic_fetch_add(&native_legacy_latchup_broken,1ull,__ATOMIC_RELAXED);
         }
-        if(native_timed_present::due(d))return false;
-        timedKickDeferred=true;
-        if(ownWake) {
-            // With nothing in transmission a command mode panel takes a flip made at the start of a refresh at once. The target lies 1/8 of a
-            // period before its refresh, so this wake is 1/8 into the refresh before it: that one has begun, and 7/8 are left for the flip.
-            const uint64_t asleep=nowCont>nowAbs?nowCont-nowAbs:0,at=requested-asleep-effPeriod*3/4;
-            vsyncTimer->wakeAtTime(at>nowAbs+effPeriod/8?at:nowAbs+effPeriod/8);
+        const bool due=native_timed_present::due(d);
+        // A command mode panel with nothing in transmission takes a flip made at the start of a refresh at once, a refresh early. The swap
+        // waits until 1/8 into the refresh before its own. Right after a latch that picture is in transmission and the flip queues behind it.
+        const bool sending=latchRequest || (lastConfirmedLatchAbs && nowAbs-lastConfirmedLatchAbs<effPeriod/2);
+        if(exact && !sending) {
+            const uint64_t release=native_timed_present::idleRelease(requested-(nowCont>nowAbs?nowCont-nowAbs:0),clock);
+            if(nowAbs>=release || release-nowAbs>horizon)return false;
+            timedKickDeferred=true;holdTimer->wakeAtTime(release);
+            return true;
         }
+        if(due)return false;
+        timedKickDeferred=true;
+        if(exact && !latchRequest)
+            holdTimer->wakeAtTime(native_timed_present::idleRelease(requested-(nowCont>nowAbs?nowCont-nowAbs:0),clock));
         return true;
     }
     uint32_t desiredDirectLayers(const NativeDpuBackendOps **outOps=nullptr) const {
@@ -2478,11 +2483,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void vsyncTick() {
         vsyncArmed=false;
         if(!vsyncTimer)return;
-        if(!vsyncWanted()) {
-            native_legacy_vsync_observed(2,vsyncHz);
-            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
-            return;
-        }
+        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
         const uint64_t now=mach_absolute_time();
         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
         native_legacy_vsync_observed(1,vsyncHz);
@@ -2509,6 +2510,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
         if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
     }
+    static void holdFired(OSObject *owner,IOTimerEventSource *) {
+        auto *d=static_cast<NativeLegacyDisplay *>(owner);
+        if(d->timedKickDeferred){d->timedKickDeferred=false;d->kickSwapQueue();}
+    }
     void startVsync() {
         unsigned hz=native_legacy_refresh_hz();
         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
@@ -2523,6 +2528,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
+        holdTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::holdFired);
+        if(holdTimer && loop->addEventSource(holdTimer)!=kIOReturnSuccess)OSSafeReleaseNULL(holdTimer);
         unsigned hwVb=1;PE_parse_boot_argn("gop-hw-vblank",&hwVb,sizeof(hwVb));
         if(hwVb && &sheng_dpu_vblank_register) {
             vblankWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::hwVblankFired);
@@ -2551,6 +2558,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         vsyncTimer->cancelTimeout();
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
         OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
+        if(holdTimer) {
+            holdTimer->cancelTimeout();
+            if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(holdTimer);
+            OSSafeReleaseNULL(holdTimer);
+        }
     }
 public:
     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
