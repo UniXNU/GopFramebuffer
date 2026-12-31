@@ -3450,11 +3450,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // latched display-sleep swap can still retire without being stalled by the 5 s SwapWait
     // timeout. Standby modes that actually gate the display report false from the board hook;
     // outside system sleep the logical standby flags still gate MMIO as before.
+    bool acceptHardwareAwakeNow() {
+        if(systemSleepingNow() || panelPowerOff)return false;
+        if(!isBlankIntentAuthorized())return false;
+        if(!&sheng_display_standby_mmio_ready || !sheng_display_standby_mmio_ready())return false;
+        StandbySpinGuard guard(gBlankIntentLock);
+        if(!ownsBlankIntentLocked())return false;
+        gPhysicalStandbyOff=false;
+        gStandbyEntryPending=false;
+        gBlankIntentStandbyOff=false;
+        __atomic_store_n(&notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+        displayAwakeConfirmed=true;
+        standbyRequested=false;
+        return true;
+    }
     bool displayHardwareReady() {
         if(!isBlankIntentAuthorized())return false;
         if(&sheng_display_standby_mmio_ready) {
             if(!sheng_display_standby_mmio_ready())return false;
             if(systemSleepingNow())return true;
+            if(acceptHardwareAwakeNow())return true;
             StandbySpinGuard guard(gBlankIntentLock);
             if(gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff)return false;
             return true;
@@ -3471,6 +3486,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
            &sheng_display_standby_mmio_ready && sheng_display_standby_mmio_ready()) {
             return WakeStatus::Ready;
         }
+        if(acceptHardwareAwakeNow())return WakeStatus::Ready;
         if(!&sheng_display_standby_wait_awake) {
             if(panelPowerOff || systemSleepingNow())return WakeStatus::Failed;
             if(&sheng_display_standby_mmio_ready && !&sheng_display_standby_notify) {
@@ -4319,61 +4335,67 @@ public:
                         __atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);
                         blanked=false;
                     }
-                    if(!blanked) {
-                        __atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
-                        gBlankIntentStandbyOff=false;
-                        gStandbyEntryPending=false;
-                        __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
-                        notifyEpoch=__atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
-                        wakeGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
-                        StandbySpinGuard lguard(lifecycleLock);
-                        if(pmOffPendingAcks)promotePmAcksLocked(pmOffPendingAcks);
-                        if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
-                            promotePmAcksLocked(pmWakePendingAcks);
-                    } else {
-                        notifyEpoch=__atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE);
-                    }
+                    if(!blanked) __atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
+                    // A display power-on cancels a pending standby/gating intent even when the compositor
+                    // still holds a blank frame; the panel stays dark through gPanelBlanked/panel_off until
+                    // a frame arrives, but the pending swap must be able to pass waitDisplayAwake().
+                    gBlankIntentStandbyOff=false;
+                    gStandbyEntryPending=false;
+                    __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                    notifyEpoch=__atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                    wakeGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
+                    StandbySpinGuard lguard(lifecycleLock);
+                    if(pmOffPendingAcks)promotePmAcksLocked(pmOffPendingAcks);
+                    if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
+                        promotePmAcksLocked(pmWakePendingAcks);
                 }
             }
-            if(isOwner && !blanked) {
+            if(isOwner) {
                 standbyRequested=false;
                 notifyWakeLocked();
-                if(&sheng_display_standby_mmio_ready &&
-                   (!&sheng_display_standby_wait_awake || !__atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE))) {
-                    (void)displayMmioReady();
-                } else if(!systemSleepingNow()) {
-                    if(&sheng_display_standby_wait_awake) {
-                        if(allowSyncOffGate && outDeferSyncWake) {
-                            StandbySpinGuard lguard(lifecycleLock);
-                            if(!pmTransitionClosing) {
-                                __atomic_add_fetch(&pmWakeWaiters,1u,__ATOMIC_SEQ_CST);
-                                countedWakeWaiter=true;
-                                needOffGateWake=true;
+                if(acceptHardwareAwakeNow()) {
+                    // Hardware is already reachable: clear any stale logical standby state so the
+                    // first frame after wake passes waitDisplayAwake/displayHardwareReady at once.
+                } else if(!blanked) {
+                    if(&sheng_display_standby_mmio_ready &&
+                       (!&sheng_display_standby_wait_awake || !__atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE))) {
+                        (void)displayMmioReady();
+                    } else if(!systemSleepingNow()) {
+                        if(&sheng_display_standby_wait_awake) {
+                            if(allowSyncOffGate && outDeferSyncWake) {
+                                StandbySpinGuard lguard(lifecycleLock);
+                                if(!pmTransitionClosing) {
+                                    __atomic_add_fetch(&pmWakeWaiters,1u,__ATOMIC_SEQ_CST);
+                                    countedWakeWaiter=true;
+                                    needOffGateWake=true;
+                                } else {
+                                    displayAwakeConfirmed=false;
+                                }
+                            } else if(!outAsyncPmAck && canDispatchPmCallbacks()) {
+                                runDirectOffGateWake=true;
                             } else {
+                                needOffGateWake=true;
                                 displayAwakeConfirmed=false;
+                                StandbySpinGuard lguard(lifecycleLock);
+                                const bool admitted=admitPmWakeWorkerLifeLocked(wakeGen,notifyEpoch,&enterWakeCall);
+                                if(admitted && outAsyncPmAck) {
+                                    if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
+                                        promotePmAcksLocked(pmWakePendingAcks);
+                                    pmWakeAckEpoch=notifyEpoch;
+                                    ++pmWakePendingAcks;
+                                    asyncWakeAck=true;
+                                }
                             }
-                        } else if(!outAsyncPmAck && canDispatchPmCallbacks()) {
-                            runDirectOffGateWake=true;
                         } else {
-                            needOffGateWake=true;
-                            displayAwakeConfirmed=false;
-                            StandbySpinGuard lguard(lifecycleLock);
-                            const bool admitted=admitPmWakeWorkerLifeLocked(wakeGen,notifyEpoch,&enterWakeCall);
-                            if(admitted && outAsyncPmAck) {
-                                if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
-                                    promotePmAcksLocked(pmWakePendingAcks);
-                                pmWakeAckEpoch=notifyEpoch;
-                                ++pmWakePendingAcks;
-                                asyncWakeAck=true;
+                            bool physClosed=false;
+                            {
+                                StandbySpinGuard guard(gBlankIntentLock);
+                                physClosed=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff;
                             }
+                            displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow();
                         }
                     } else {
-                        bool physClosed=false;
-                        {
-                            StandbySpinGuard guard(gBlankIntentLock);
-                            physClosed=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff;
-                        }
-                        displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow();
+                        displayAwakeConfirmed=false;
                     }
                 } else {
                     displayAwakeConfirmed=false;
@@ -4407,7 +4429,12 @@ public:
                 if(!ownsBlankIntentLocked() || __atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE)!=notifyEpoch)
                     return;
             }
-            if(!blanked && displayMmioReady())resumeAfterWake();
+            if(!blanked) {
+                if(displayMmioReady())resumeAfterWake();
+            } else if(latchRequest || stagedRequest || pendingSwapRequest()) {
+                if(!systemSleepingNow()) resumeAfterWake();
+                else armWakePoll();
+            }
         }
     }
     IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
