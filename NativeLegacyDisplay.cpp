@@ -1223,16 +1223,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
             uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
             vsyncTimer->wakeAtTime(now+wd);
+            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
         } else if(vsyncArmed && !vsyncWanted()) {
             vsyncArmed=false;
             if(vsyncTimer)vsyncTimer->cancelTimeout();
             native_legacy_vsync_observed(2,vsyncHz);
         }
-        if(timedKickDeferred) {
-            if(!vsyncArmed && vsyncTimer)vsyncTimer->cancelTimeout();
-            timedKickDeferred=false;kickSwapQueue();
-        }
-        if(!vsyncWanted() && !latchRequest && !timedKickDeferred && &sheng_dpu_vblank_arm) {
+        if(!vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
             sheng_dpu_vblank_arm(false);
         }
     }
@@ -1255,9 +1252,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     bool presentNotDue(const OriginalLegacySwapRequest *request) {
         if(!native_legacy_timed_present || !request || !vsyncInterval)return false;
-        // A held swap needs a wake: the vsync tick, the latch of the swap before it, or a VBlank armed for it. iOS registers no vsync client.
+        // A held swap needs a wake: the vsync tick, the latch of the swap before it, or a timer of its own. iOS registers no vsync client.
         const bool ownWake=!vsyncArmed && !latchRequest;
-        if(ownWake && (native_legacy_timed_present!=2 || !gopHwVblank || !vsyncTimer || !&sheng_dpu_vblank_arm))return false;
+        if(ownWake && (native_legacy_timed_present!=2 || !vsyncTimer))return false;
         uint64_t requested=0;
         memcpy(&requested,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(requested));
         if(!requested)return false;
@@ -1273,9 +1270,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(native_timed_present::due(d))return false;
         timedKickDeferred=true;
         if(ownWake) {
-            sheng_dpu_vblank_arm(true);
-            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
-            vsyncTimer->wakeAtTime(nowAbs+wd);
+            // With nothing in transmission a command mode panel takes a flip made at the start of a refresh at once. The target lies 1/8 of a
+            // period before its refresh, so this wake is 1/8 into the refresh before it: that one has begun, and 7/8 are left for the flip.
+            const uint64_t asleep=nowCont>nowAbs?nowCont-nowAbs:0,at=requested-asleep-effPeriod*3/4;
+            vsyncTimer->wakeAtTime(at>nowAbs+effPeriod/8?at:nowAbs+effPeriod/8);
         }
         return true;
     }
