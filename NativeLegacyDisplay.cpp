@@ -1259,7 +1259,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t nowCont=mach_continuous_time();
         const uint64_t nowAbs=mach_absolute_time();
         const uint64_t effPeriod=measuredPeriod?measuredPeriod:vsyncInterval;
-        const native_timed_present::Clock clock={nowAbs,nowCont,vsyncPllAnchor,effPeriod,horizon,validatedMachAt(request),false,measuredPeriod!=0};
+        const native_timed_present::Clock clock={nowAbs,nowCont,vsyncPllAnchor,effPeriod,horizon,validatedMachAt(request),false,measuredPeriod!=0,native_legacy_timed_present==2};
         const auto d=native_timed_present::decide(requested,clock);
         if(d==native_timed_present::Decision::LatchupBroken) {
             __atomic_fetch_add(&native_legacy_latchup_broken,1ull,__ATOMIC_RELAXED);
@@ -2661,7 +2661,7 @@ public:
         unsigned latch2Stage=1;PE_parse_boot_argn("gop-latch-2stage",&latch2Stage,sizeof(latch2Stage));
         gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
-        native_legacy_timed_present=tpMode!=0;
+        native_legacy_timed_present=tpMode>2?1u:tpMode;
         startVsync();startDirect();return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a

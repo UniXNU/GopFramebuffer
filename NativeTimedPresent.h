@@ -17,6 +17,7 @@ struct Clock {
     uint64_t accepted;      // mach absolute time the swap was validated/accepted (0: unknown)
     bool phasedOrdinary;    // false on macOS 26C5035r / iOS 27: render server stamps the frame end it wants
     bool periodCalibrated = true;
+    bool exact = false;     // hold every swap until the refresh nearest its target
 };
 
 enum class Decision {
@@ -115,7 +116,9 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
     // when free_pages == 1, finish_update adds 1*P to (frame_time - 0.125*P), stamping nextFrameEnd + 0.875*P.
     // Holding that stamp traps 120 Hz animations at 60 Hz (16.67 ms) indefinitely, while explicit
     // presentAtTime: / CAMetalDisplayLink targets clamp to >= nextFrameEnd + P.
-    if (!c.phasedOrdinary && agePeriods <= 2 &&
+    // iOS stamps every frame of a steady 120 Hz animation this way. Released early, it reaches the glass one refresh
+    // sooner than the frames that finish later, so the refresh spacing alternates; `exact` holds it.
+    if (!c.exact && !c.phasedOrdinary && agePeriods <= 2 &&
         requested > nextFrameEnd + (c.period * 3) / 4 &&
         requested < nextFrameEnd + c.period - c.period / 16)
         return Decision::LatchupBroken;
