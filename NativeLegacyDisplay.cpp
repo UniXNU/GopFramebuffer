@@ -2785,7 +2785,7 @@ public:
         // power output, power control or a hardware power transition.
         static IOPMPowerState states[2]={};
         states[0].version=states[1].version=1;
-        states[1].capabilityFlags=kIOPMDeviceUsable;
+        states[1].capabilityFlags=kIOPMDeviceUsable|kIOPMPreventIdleSleep; // idle sleep waits for the screen to go dark
         PMinit();logicalPM=initialized;
         if(!logicalPM){native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;}
         provider->joinPMtree(this);
